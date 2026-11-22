@@ -270,6 +270,28 @@ def _extraer_total(texto):
         return max(_a_float(x.group(1)) for x in m)
     return 0.0
 
+def _extraer_firma(texto):
+    """Firma electrónica del PDF FEL: texto largo (hex/base64) que sigue a la etiqueta; nunca se mezcla con el DTE ni la serie."""
+    m = re.search(r"Firma\s+Electr[oó]nica[\s:\.\-]*", texto, re.I)
+    if not m:
+        return ""
+    partes = []
+    for linea in texto[m.end():m.end() + 2000].splitlines():
+        l = linea.strip()
+        if not l:
+            if partes:
+                break
+            continue
+        tokens = l.split()
+        if all(re.fullmatch(r"[A-Za-z0-9+/=_\-]{12,}", t) for t in tokens):
+            partes.append("".join(tokens))
+        else:
+            if not partes and tokens and re.fullmatch(r"[A-Za-z0-9+/=_\-]{20,}", tokens[0]):
+                partes.append(tokens[0])
+            break
+    firma = "".join(partes)
+    return firma[:600] if len(firma) >= 20 else ""
+
 def _parse_texto_dte(texto):
     datos = {"numero_dte": "", "numero_dte_corto": "", "serie": "", "fecha": None,
              "emisor_nombre": "", "emisor_nit": "", "receptor_nombre": "", "receptor_nit": "",
@@ -319,6 +341,9 @@ def _parse_texto_dte(texto):
         datos["receptor_nombre"] = "CONSUMIDOR FINAL"
 
     datos["total"] = _extraer_total(texto)
+    datos["firma_electronica"] = _extraer_firma(texto)
+    if len(datos["numero_dte"]) > 40 or datos["numero_dte"] == datos["firma_electronica"]:
+        datos["numero_dte"] = datos["numero_dte_corto"]      # nunca usar la firma como número de DTE
     datos["idp_doc"] = 0.0
     datos["idp_mencionado"] = bool(re.search(r"\bIDP\b|Distribuci[oó]n\s+de\s+Petr[oó]leo|\bPETR[OÓ]LEO\b", texto, re.I))
     datos["texto"] = texto
@@ -412,6 +437,8 @@ def _extraer_datos_xml(data):
             elif nombre_imp.startswith("PETR") or nombre_imp.startswith("IDP"):
                 datos["idp_doc"] += monto_imp
     datos["idp_mencionado"] = datos["idp_doc"] > 0
+    firmas = [(el.text or "").strip().replace("\n", "").replace(" ", "") for el in root.iter() if local(el.tag) == "SignatureValue"]
+    datos["firma_electronica"] = (firmas[-1] if firmas else "")[:600]
     datos["faltantes"] = [n for n, k in (("Número DTE", "numero_dte"), ("Fecha", "fecha"), ("NIT emisor", "emisor_nit"),
                                           ("Nombre emisor", "emisor_nombre"), ("Total", "total")) if not datos.get(k)]
     return datos
@@ -430,6 +457,8 @@ def extraer_datos_dte_sat(archivo):
         data = archivo.read()
     return extraer_datos_dte_bytes(data, getattr(archivo, "name", ""))
 # ---- END HELPERS DTE ----
+
+extraer_datos_pdf_fel = extraer_datos_dte_sat   # nombre alternativo
 
 @st.cache_data(show_spinner=False)
 def extraer_cache(data, nombre):
@@ -553,45 +582,90 @@ def registrar_partida_compra(c, empresa_id, fecha, cod_d, nom_d, cod_h, nom_h, s
 # ==========================================
 # INVENTARIO RÁPIDO DESDE COMPRAS
 # ==========================================
-def asegurar_esquema():
-    """Prepara (solo si falta) la columna IDP y la tabla de líneas de inventario.
-    Primero consulta si ya existen para NO pedir bloqueos sobre 'facturas' en cada sesión,
-    y usa un tiempo máximo de espera para que la app nunca se quede colgada."""
-    if "schema_idp" in st.session_state and "schema_items" in st.session_state:
+def init_db():
+    """Crea (solo si faltan) las columnas y tablas nuevas. Primero consulta si existen para no pedir
+    bloqueos sobre las tablas en cada sesión, y usa un tiempo máximo de espera para no colgar la app."""
+    if st.session_state.get("_db_ok"):
         return
 
+    def col(tabla, columna):
+        return f"SELECT 1 FROM information_schema.columns WHERE table_name = '{tabla}' AND column_name = '{columna}'"
+
     pasos = (
-        ("schema_idp",
-         "SELECT 1 FROM information_schema.columns WHERE table_name = 'facturas' AND column_name = 'idp'",
-         "ALTER TABLE facturas ADD COLUMN IF NOT EXISTS idp NUMERIC DEFAULT 0"),
+        ("schema_idp", col("facturas", "idp"), "ALTER TABLE facturas ADD COLUMN IF NOT EXISTS idp NUMERIC DEFAULT 0"),
+        ("schema_firma", col("facturas", "firma_electronica"), "ALTER TABLE facturas ADD COLUMN IF NOT EXISTS firma_electronica TEXT"),
+        ("schema_constancia", col("facturas", "constancia_retencion"), "ALTER TABLE facturas ADD COLUMN IF NOT EXISTS constancia_retencion TEXT"),
+        ("schema_constancia_fecha", col("facturas", "constancia_fecha"), "ALTER TABLE facturas ADD COLUMN IF NOT EXISTS constancia_fecha TEXT"),
+        ("schema_constancia_monto", col("facturas", "constancia_monto"), "ALTER TABLE facturas ADD COLUMN IF NOT EXISTS constancia_monto NUMERIC DEFAULT 0"),
+        ("schema_comprobante", col("facturas", "comprobante_credito"), "ALTER TABLE facturas ADD COLUMN IF NOT EXISTS comprobante_credito TEXT"),
         ("schema_items",
          "SELECT to_regclass('factura_items')",
          """CREATE TABLE IF NOT EXISTS factura_items (
                 id TEXT PRIMARY KEY, factura_id TEXT NOT NULL, empresa_id TEXT NOT NULL, producto_id TEXT,
                 descripcion TEXT, cantidad NUMERIC DEFAULT 0, costo_total NUMERIC DEFAULT 0, created_at TEXT)"""),
+        ("schema_items_precio", col("factura_items", "precio_total"), "ALTER TABLE factura_items ADD COLUMN IF NOT EXISTS precio_total NUMERIC DEFAULT 0"),
+        ("schema_kardex",
+         "SELECT to_regclass('kardex_mov')",
+         """CREATE TABLE IF NOT EXISTS kardex_mov (
+                id TEXT PRIMARY KEY, empresa_id TEXT NOT NULL, producto_id TEXT NOT NULL, fecha TEXT, tipo TEXT,
+                cantidad NUMERIC DEFAULT 0, costo_unitario NUMERIC DEFAULT 0, costo_total NUMERIC DEFAULT 0,
+                existencia_saldo NUMERIC DEFAULT 0, costo_promedio_saldo NUMERIC DEFAULT 0,
+                factura_id TEXT, referencia TEXT, descripcion TEXT, usuario TEXT, created_at TEXT)"""),
     )
+    conn = None
+    try:
+        conn = get_db_connection()
+    except Exception:
+        for flag, _, _ in pasos:
+            st.session_state[flag] = False
+        st.session_state["fact_cols"] = set()
+        st.session_state["items_cols"] = set()
+        st.session_state["_db_ok"] = True
+        return
     for flag, sql_existe, sql_crear in pasos:
-        conn = None
         try:
-            conn = get_db_connection()
             cur = conn.cursor()
             cur.execute("SET LOCAL lock_timeout = '3s'")
             cur.execute(sql_existe)
             fila = cur.fetchone()
-            existe = bool(fila and fila[0])
-            if not existe:
+            if not bool(fila and fila[0]):
                 cur.execute(sql_crear)
             conn.commit()
-            conn.close()
             st.session_state[flag] = True
         except Exception:
             try:
-                if conn:
-                    conn.rollback()
-                    conn.close()
+                conn.rollback()
             except Exception:
                 pass
             st.session_state[flag] = False
+    # Columnas realmente disponibles (los INSERT solo usan columnas que existen)
+    for clave, tabla in (("fact_cols", "facturas"), ("items_cols", "factura_items")):
+        try:
+            cur = conn.cursor()
+            cur.execute("SELECT column_name FROM information_schema.columns WHERE table_name = %s", (tabla,))
+            st.session_state[clave] = {r[0].lower() for r in cur.fetchall()}
+            conn.commit()
+        except Exception:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            st.session_state[clave] = set()
+    try:
+        conn.close()
+    except Exception:
+        pass
+    st.session_state["_db_ok"] = True
+
+asegurar_esquema = init_db   # nombre anterior (compatibilidad)
+
+def agregar_columnas_extra(cols, vals, extras):
+    """Agrega al INSERT solo las columnas opcionales que existen realmente en la tabla facturas."""
+    existentes = st.session_state.get("fact_cols", set())
+    for k, v in extras.items():
+        if k in existentes:
+            cols.append(k)
+            vals.append(v)
 
 def repartir_costos(totales, base):
     """Reparte la base de la factura entre las líneas de inventario según el peso de cada línea."""
@@ -656,12 +730,35 @@ def crear_producto_db(empresa_id, codigo, descripcion, precio_venta=0.0):
             pass
         return None, str(e)
 
-def aplicar_linea_kardex(c, pid, cant, costo):
-    """Suma existencias y recalcula el costo promedio ponderado de un producto."""
+def mk_mov(empresa_id, fecha, factura_id, referencia, descripcion):
+    """Contexto de un movimiento de Kárdex (se registra en la bitácora kardex_mov)."""
+    usuario = ""
+    try:
+        usuario = st.session_state.user["username"]
+    except Exception:
+        pass
+    return {"empresa_id": str(empresa_id), "fecha": str(fecha), "factura_id": (str(factura_id) if factura_id else None),
+            "referencia": str(referencia or ""), "descripcion": str(descripcion or ""), "usuario": usuario}
+
+def registrar_mov_kardex(c, mov, pid, tipo, cant, costo_total, saldo_ex, saldo_cp):
+    """Escribe una línea en la bitácora del Kárdex (kardex_mov)."""
+    if not mov or not st.session_state.get("schema_kardex"):
+        return
+    cant, costo_total = float(cant or 0), float(costo_total or 0)
+    cu = round(costo_total / cant, 4) if cant else 0.0
+    c.execute("""INSERT INTO kardex_mov (id, empresa_id, producto_id, fecha, tipo, cantidad, costo_unitario, costo_total,
+                                         existencia_saldo, costo_promedio_saldo, factura_id, referencia, descripcion, usuario, created_at)
+                 VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
+              (f"km-{uuid.uuid4().hex[:14]}", mov["empresa_id"], str(pid), mov["fecha"], tipo, cant, cu, costo_total,
+               float(saldo_ex or 0), float(saldo_cp or 0), mov.get("factura_id"), mov.get("referencia"),
+               mov.get("descripcion"), mov.get("usuario"), datetime.now().isoformat()))
+
+def aplicar_linea_kardex(c, pid, cant, costo, mov=None, tipo="ENTRADA"):
+    """Suma existencias, recalcula el costo promedio ponderado y registra el movimiento."""
     c.execute("SELECT existencia, costo_promedio FROM productos WHERE id = %s", (pid,))
     r = c.fetchone()
     if not r:
-        raise ValueError("Un producto de la compra ya no existe en el catálogo del Kárdex.")
+        raise ValueError("Un producto de la operación ya no existe en el catálogo del Kárdex.")
     ex, co = float(r[0] or 0), float(r[1] or 0)
     cant, costo = float(cant or 0), float(costo or 0)
     nuevo = ex + cant
@@ -670,8 +767,9 @@ def aplicar_linea_kardex(c, pid, cant, costo):
     else:
         cp = round(costo / cant, 2) if cant else co
     c.execute("UPDATE productos SET existencia = %s, costo_promedio = %s WHERE id = %s", (nuevo, cp, pid))
+    registrar_mov_kardex(c, mov, pid, tipo, cant, costo, nuevo, cp)
 
-def revertir_linea_kardex(c, pid, cant, costo):
+def revertir_linea_kardex(c, pid, cant, costo, mov=None, tipo="ANULA ENTRADA"):
     """Descuenta existencias de una línea y recalcula el costo promedio (inverso de aplicar_linea_kardex)."""
     c.execute("SELECT existencia, costo_promedio FROM productos WHERE id = %s", (pid,))
     r = c.fetchone()
@@ -681,6 +779,108 @@ def revertir_linea_kardex(c, pid, cant, costo):
     ex_n = max(ex - float(cant or 0), 0.0)
     co_n = round(max((ex * co - float(costo or 0)) / ex_n, 0.0), 2) if ex_n > 0 else co
     c.execute("UPDATE productos SET existencia = %s, costo_promedio = %s WHERE id = %s", (ex_n, co_n, pid))
+    registrar_mov_kardex(c, mov, pid, tipo, cant, costo, ex_n, co_n)
+
+def aplicar_salida_kardex(c, pid, cant, mov=None, tipo="SALIDA"):
+    """Descarga existencias al costo promedio vigente. Devuelve el costo total de la salida."""
+    c.execute("SELECT existencia, costo_promedio FROM productos WHERE id = %s", (pid,))
+    r = c.fetchone()
+    if not r:
+        raise ValueError("Un producto de la venta ya no existe en el catálogo del Kárdex.")
+    ex, co = float(r[0] or 0), float(r[1] or 0)
+    cant = float(cant or 0)
+    costo = round(cant * co, 2)
+    nuevo = ex - cant
+    c.execute("UPDATE productos SET existencia = %s WHERE id = %s", (nuevo, pid))
+    registrar_mov_kardex(c, mov, pid, tipo, cant, costo, nuevo, co)
+    return costo
+
+def insertar_item_factura(c, factura_id, empresa_id, lin, costo, now_str, precio_total=None):
+    """Guarda la línea de producto de una factura (compra o venta) en factura_items."""
+    if not st.session_state.get("schema_items"):
+        return
+    cols = ["id", "factura_id", "empresa_id", "producto_id", "descripcion", "cantidad", "costo_total", "created_at"]
+    vals = [f"fi-{uuid.uuid4().hex[:12]}", str(factura_id), str(empresa_id), str(lin["pid"]), lin["label"],
+            float(lin["cant"]), float(costo), now_str]
+    if precio_total is not None and "precio_total" in st.session_state.get("items_cols", set()):
+        cols.append("precio_total")
+        vals.append(float(precio_total))
+    c.execute(f"INSERT INTO factura_items ({', '.join(cols)}) VALUES ({', '.join(['%s'] * len(cols))})", tuple(vals))
+
+# ---------- Contabilidad de ventas ----------
+def glosa_venta(num, cli):
+    return f"Factura Venta {str(num).strip()} a {str(cli).strip()}"
+
+def glosa_costo_venta(num, cli):
+    return f"Costo de Venta Factura {str(num).strip()} a {str(cli).strip()}"
+
+def _nombre_cuenta(c, empresa_id, codigo, defecto):
+    try:
+        c.execute("SELECT nombre FROM nomenclatura WHERE empresa_id = %s AND codigo = %s", (str(empresa_id), codigo))
+        r = c.fetchone()
+        return r[0] if r and r[0] else defecto
+    except Exception:
+        return defecto
+
+def registrar_partida_venta(c, empresa_id, fecha, cuenta_debe, cuenta_haber, sub, iva, m_isr, m_iva, liq, num, cli, now_str,
+                            const_num="", const_fecha="", partida_no=None):
+    """Asienta la venta: Debe cobro + retenciones soportadas (con su constancia) / Haber ingreso + IVA débito."""
+    debe_total = round(float(liq) + float(m_isr) + float(m_iva), 2)
+    haber_total = round(float(sub) + float(iva), 2)
+    if abs(debe_total - haber_total) > 0.01:
+        raise ValueError(f"La partida de venta no cuadra: Debe Q{debe_total:,.2f} vs Haber Q{haber_total:,.2f}")
+    if partida_no is None:
+        c.execute("SELECT COALESCE(MAX(partida_no), 0) + 1 FROM libro_diario WHERE empresa_id = %s", (str(empresa_id),))
+        p_no = int(c.fetchone()[0])
+    else:
+        p_no = int(partida_no)
+    ref = str(num).strip()
+    glosa = glosa_venta(num, cli)
+    cod_d, nom_d = cuenta_debe.split(" - ", 1) if " - " in cuenta_debe else (cuenta_debe, cuenta_debe)
+    cod_h, nom_h = cuenta_haber.split(" - ", 1) if " - " in cuenta_haber else (cuenta_haber, cuenta_haber)
+    q = """INSERT INTO libro_diario (empresa_id, partida_no, fecha, codigo_cuenta, nombre_cuenta, debe, haber, concepto, referencia_id, created_at)
+           VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)"""
+    f = str(fecha)
+    emp = str(empresa_id)
+    c.execute(q, (emp, p_no, f, str(cod_d), str(nom_d), float(liq), 0.0, glosa, ref, now_str))
+    if m_isr > 0:
+        suf = f" · Constancia ISR No. {const_num} ({const_fecha})" if const_num else ""
+        c.execute(q, (emp, p_no, f, "1.1.03.02", "ISR Retenido por Acreditar", float(m_isr), 0.0, glosa + suf, ref, now_str))
+    if m_iva > 0:
+        suf = f" · Constancia IVA No. {const_num} ({const_fecha})" if const_num else ""
+        c.execute(q, (emp, p_no, f, "1.1.03.03", "Constancias Retención IVA", float(m_iva), 0.0, glosa + suf, ref, now_str))
+    c.execute(q, (emp, p_no, f, str(cod_h), str(nom_h), 0.0, float(sub), glosa, ref, now_str))
+    if iva > 0:
+        c.execute(q, (emp, p_no, f, "2.1.02.01", "IVA por Pagar (Débito Fiscal)", 0.0, float(iva), glosa, ref, now_str))
+    return p_no
+
+def borrar_partida_venta(c, empresa_id, num, cli):
+    """Borra SOLO el asiento de esta venta (por referencia y glosa exactas). Devuelve (partida_no, filas_borradas)."""
+    glosa = glosa_venta(num, cli)
+    ref = str(num).strip()
+    c.execute("SELECT MIN(partida_no) FROM libro_diario WHERE empresa_id = %s AND referencia_id = %s AND (concepto = %s OR concepto LIKE %s)",
+              (str(empresa_id), ref, glosa, glosa + " · Constancia %"))
+    p_old = c.fetchone()[0]
+    c.execute("DELETE FROM libro_diario WHERE empresa_id = %s AND referencia_id = %s AND (concepto = %s OR concepto LIKE %s)",
+              (str(empresa_id), ref, glosa, glosa + " · Constancia %"))
+    return p_old, c.rowcount
+
+def registrar_costo_venta(c, empresa_id, fecha, num, cli, costo_total, now_str):
+    """Asiento del costo de ventas: Debe 5.1.01.01 Costo de Ventas / Haber 1.1.04.01 Inventario."""
+    costo_total = round(float(costo_total or 0), 2)
+    if costo_total <= 0:
+        return None
+    c.execute("SELECT COALESCE(MAX(partida_no), 0) + 1 FROM libro_diario WHERE empresa_id = %s", (str(empresa_id),))
+    p_no = int(c.fetchone()[0])
+    glosa = glosa_costo_venta(num, cli)
+    ref = str(num).strip()
+    nom_c = _nombre_cuenta(c, empresa_id, "5.1.01.01", "Costo de Ventas")
+    nom_i = _nombre_cuenta(c, empresa_id, "1.1.04.01", "Inventario de Mercaderías")
+    q = """INSERT INTO libro_diario (empresa_id, partida_no, fecha, codigo_cuenta, nombre_cuenta, debe, haber, concepto, referencia_id, created_at)
+           VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)"""
+    c.execute(q, (str(empresa_id), p_no, str(fecha), "5.1.01.01", nom_c, costo_total, 0.0, glosa, ref, now_str))
+    c.execute(q, (str(empresa_id), p_no, str(fecha), "1.1.04.01", nom_i, 0.0, costo_total, glosa, ref, now_str))
+    return p_no
 
 def leer_factura(factura_id, empresa_id):
     conn = None
@@ -717,7 +917,7 @@ def leer_items_factura(factura_id, empresa_id):
             pass
         return pd.DataFrame(columns=cols)
 
-def ui_lineas_kardex(pfx, key_lineas, key_nonce, key_sel, productos_bd, empresa_id):
+def ui_lineas_kardex(pfx, key_lineas, key_nonce, key_sel, productos_bd, empresa_id, modo="compra"):
     """Interfaz reutilizable: buscar producto, crearlo si no existe y agregar líneas (producto, cantidad, total)."""
     if key_lineas not in st.session_state:
         st.session_state[key_lineas] = []
@@ -726,8 +926,12 @@ def ui_lineas_kardex(pfx, key_lineas, key_nonce, key_sel, productos_bd, empresa_
     ln = st.session_state[key_nonce]
     lineas = st.session_state[key_lineas]
 
-    st.markdown("#### 📦 Productos que ingresan al Kárdex")
-    st.caption("Agrega una línea por cada producto de la factura. Puedes agregar todas las que necesites.")
+    if modo == "venta":
+        st.markdown("#### 📦 Artículos vendidos (se descargan del Kárdex)")
+        st.caption("Agrega una línea por cada artículo vendido. El costo de ventas se toma del costo promedio del Kárdex.")
+    else:
+        st.markdown("#### 📦 Productos que ingresan al Kárdex")
+        st.caption("Agrega una línea por cada producto de la factura. Puedes agregar todas las que necesites.")
 
     buscar_prod = st.text_input("🔎 Buscar producto (nombre o código)", key=f"{pfx}_busq_{ln}", placeholder="Escribe parte del nombre...")
     q_busq = buscar_prod.strip()
@@ -782,8 +986,12 @@ def ui_lineas_kardex(pfx, key_lineas, key_nonce, key_sel, productos_bd, empresa_
 
     l1, l2, l3 = st.columns([1.2, 1.6, 1])
     cant_linea = l1.number_input("Cantidad *", min_value=0.0, step=1.0, value=1.0, format="%.2f", key=f"{pfx}_lcant_{ln}")
-    total_linea = l2.number_input("Total de la línea Q (como aparece en la factura)", min_value=0.0, step=10.0, format="%.2f", key=f"{pfx}_ltot_{ln}",
-                                  help="Déjalo en 0 si hay un solo producto: se asigna toda la base disponible.")
+    if modo == "venta":
+        total_linea = l2.number_input("Precio de la línea Q (opcional, informativo)", min_value=0.0, step=10.0, format="%.2f", key=f"{pfx}_ltot_{ln}",
+                                      help="Solo se guarda como referencia; el costo de venta sale del costo promedio.")
+    else:
+        total_linea = l2.number_input("Total de la línea Q (como aparece en la factura)", min_value=0.0, step=10.0, format="%.2f", key=f"{pfx}_ltot_{ln}",
+                                      help="Déjalo en 0 si hay un solo producto: se asigna toda la base disponible.")
     l3.markdown("&nbsp;", unsafe_allow_html=True)
     if l3.button("➕ Agregar línea", key=f"{pfx}_ladd_{ln}"):
         if sel_p == SENT_PROD:
@@ -805,13 +1013,122 @@ def ui_lineas_kardex(pfx, key_lineas, key_nonce, key_sel, productos_bd, empresa_
             cl = st.columns([4, 1.3, 1.6, 0.8])
             cl[0].write(f"{i_l + 1}. {lin['label']}")
             cl[1].write(f"Cant: {lin['cant']:,.2f}")
-            cl[2].write(f"Q {lin['total']:,.2f}" if lin['total'] > 0 else "Total: base disponible")
+            cl[2].write(f"Q {lin['total']:,.2f}" if lin['total'] > 0 else ("Sin precio indicado" if modo == "venta" else "Total: base disponible"))
             if cl[3].button("❌", key=f"{pfx}_ldel_{i_l}_{ln}"):
                 st.session_state[key_lineas].pop(i_l)
                 st.rerun()
     else:
         st.info("Aún no hay líneas agregadas.")
     return st.session_state[key_lineas]
+
+def txt_seguro(v):
+    if v is None:
+        return ""
+    if isinstance(v, float) and v != v:
+        return ""
+    s = str(v)
+    return "" if s.lower() in ("nan", "none", "nat") else s
+
+def panel_detalle_factura(factura_id, pfx, empresa_id):
+    """Detalle de una factura. Si tocó inventario y no tiene líneas en el Kárdex, permite vincular sus artículos manualmente."""
+    row = leer_factura(factura_id, empresa_id)
+    if row is None:
+        st.info("No se encontró la factura seleccionada.")
+        return
+    tipo = str(row.get("tipo") or "")
+    es_compra = (tipo == "COMPRA")
+    num_f, ter_f = str(row.get("numero_factura") or "").strip(), str(row.get("tercero_nombre") or "").strip()
+    fecha_f = str(row.get("fecha") or "")[:10]
+    sub_f = num_seguro(row.get("subtotal"))
+    st.markdown(f"##### 🧾 {'Compra' if es_compra else 'Venta'} · Documento {num_f} · {ter_f}")
+    m1, m2, m3, m4 = st.columns(4)
+    m1.metric("Fecha", fecha_f)
+    m2.metric("Subtotal", f"Q {sub_f:,.2f}")
+    m3.metric("IVA", f"Q {num_seguro(row.get('iva')):,.2f}")
+    m4.metric("Total", f"Q {num_seguro(row.get('total')):,.2f}")
+
+    if not st.session_state.get("schema_items") or not st.session_state.get("schema_kardex"):
+        st.error("Faltan las tablas de líneas o de bitácora del Kárdex. Recarga la página para que se creen.")
+        return
+    if st.session_state.get(f"{pfx}_flash"):
+        st.success(st.session_state.pop(f"{pfx}_flash"))
+
+    items = leer_items_factura(factura_id, empresa_id)
+    if not items.empty:
+        st.markdown("**Líneas de artículos de esta factura:**")
+        st.dataframe(items[["descripcion", "cantidad", "costo_total"]].rename(
+            columns={"descripcion": "Artículo", "cantidad": "Cantidad", "costo_total": "Costo (Q)"}), use_container_width=True)
+        st.info("Esta factura ya tiene sus líneas en el Kárdex. Si es una compra y necesitas corregirlas, usa Compras → Historial → «Ajustar Kárdex de una compra».")
+        return
+
+    st.warning("Esta factura no tiene líneas de artículos registradas en el Kárdex. Agrégalas aquí para vincularlas.")
+    productos = leer_productos()
+    lineas = ui_lineas_kardex(pfx, f"{pfx}_lineas", f"{pfx}_nonce", f"{pfx}_psel", productos, empresa_id, modo=("compra" if es_compra else "venta"))
+    if not lineas:
+        return
+
+    costos, contabilizar, ok_vinc = [], False, True
+    if es_compra:
+        if len(lineas) > 1 and any(l["total"] <= 0 for l in lineas):
+            st.error("Con más de una línea, cada una debe tener su total (> 0) para repartir el costo.")
+            ok_vinc = False
+        else:
+            costos = repartir_costos([l["total"] for l in lineas], sub_f)
+    else:
+        mapa = {str(r['id']): num_seguro(r['costo_promedio']) for _, r in productos.iterrows()}
+        costos = [round(l["cant"] * mapa.get(str(l["pid"]), 0.0), 2) for l in lineas]
+        try:
+            conn_x = get_db_connection()
+            cx = conn_x.cursor()
+            cx.execute("SELECT COUNT(*) FROM libro_diario WHERE empresa_id = %s AND referencia_id = %s AND concepto = %s",
+                       (str(empresa_id), num_f, glosa_costo_venta(num_f, ter_f)))
+            ya_costo = cx.fetchone()[0]
+            conn_x.close()
+        except Exception:
+            ya_costo = 0
+        if ya_costo:
+            st.caption("Esta venta ya tiene registrado su costo de ventas en el Libro Diario.")
+        contabilizar = st.checkbox("Contabilizar costo de ventas (Debe 5.1.01.01 / Haber 1.1.04.01)", value=(ya_costo == 0), key=f"{pfx}_cogs_{factura_id}")
+    if ok_vinc:
+        st.dataframe(pd.DataFrame([{"Artículo": l["label"], "Cantidad": l["cant"], "Costo Kárdex (Q)": cst} for l, cst in zip(lineas, costos)]),
+                     use_container_width=True)
+
+    if st.button("✅ Vincular líneas al Kárdex", type="primary", key=f"{pfx}_apply_{factura_id}"):
+        if not ok_vinc:
+            st.error("Corrige las líneas antes de vincular.")
+            return
+        conn = None
+        try:
+            conn = get_db_connection()
+            c = conn.cursor()
+            now_k = datetime.now().isoformat()
+            mov_k = mk_mov(empresa_id, fecha_f, factura_id, num_f, f"Vinculación manual de líneas - {'compra' if es_compra else 'venta'} {num_f}")
+            costo_total = 0.0
+            for lin, costo in zip(lineas, costos):
+                if es_compra:
+                    aplicar_linea_kardex(c, lin["pid"], lin["cant"], costo, mov=mov_k, tipo="ENTRADA")
+                    insertar_item_factura(c, factura_id, empresa_id, lin, costo, now_k)
+                else:
+                    costo_real = aplicar_salida_kardex(c, lin["pid"], lin["cant"], mov_k, tipo="SALIDA")
+                    costo_total += costo_real
+                    insertar_item_factura(c, factura_id, empresa_id, lin, costo_real, now_k, precio_total=lin["total"])
+            if (not es_compra) and contabilizar and costo_total > 0:
+                registrar_costo_venta(c, empresa_id, fecha_f, num_f, ter_f, costo_total, now_k)
+            conn.commit()
+            conn.close()
+            st.session_state[f"{pfx}_lineas"] = []
+            st.session_state[f"{pfx}_nonce"] = st.session_state.get(f"{pfx}_nonce", 0) + 1
+            st.session_state.pop(f"{pfx}_psel", None)
+            st.session_state[f"{pfx}_flash"] = f"✅ {len(lineas)} línea(s) vinculada(s) a la factura {num_f} y registradas en el Kárdex."
+            st.rerun()
+        except Exception as err:
+            try:
+                if conn:
+                    conn.rollback()
+                    conn.close()
+            except Exception:
+                pass
+            st.error(f"❌ No se pudo vincular (no se modificó nada): {err}")
 
 # ==========================================
 # EXPORTACIÓN PDF FISCAL Y REPORTES
@@ -1002,7 +1319,7 @@ def refrescar_usuario_sesion():
               "role": row[4], "status": row[5], "assigned_empresas": row[6]})
 
 refrescar_usuario_sesion()
-asegurar_esquema()
+init_db()
 curr_u = st.session_state.user
 is_admin = curr_u["role"] == "admin"
 
@@ -1139,6 +1456,7 @@ elif selected_menu in ["🛒 Factura de Compras", "🛒 Compras y Gastos"]:
             num_fac = c1.text_input("Número Factura / Documento *", value=pre_datos.get("numero_dte", ""), key=f"fc_num_{base}")
             serie = c2.text_input("Serie", value=pre_datos.get("serie", ""), key=f"fc_ser_{base}")
             fecha_fac = c3.date_input("Fecha de Emisión", value=pre_datos.get("fecha") or hoy_gt(), key=f"fc_fec_{base}")
+            firma_electronica = st.text_input("Firma electrónica (FEL)", value=pre_datos.get("firma_electronica", ""), key=f"fc_firma_{base}")
 
             c4, c5 = st.columns(2)
             SENT_PROV = "-- Ingresar Manual / Desde PDF --"
@@ -1348,9 +1666,7 @@ elif selected_menu in ["🛒 Factura de Compras", "🛒 Compras y Gastos"]:
                                   1 if m_iva > 0 else 0, float(t_iva), float(m_iva), float(liq),
                                   float(liq if es_credito else 0.0), "PENDIENTE" if es_credito else "PAGADO",
                                   str(curr_u['username']), now_str]
-                        if con_columna_idp:
-                            cols_f.append("idp")
-                            vals_f.append(float(monto_idp))
+                        agregar_columnas_extra(cols_f, vals_f, {"idp": float(monto_idp), "firma_electronica": firma_electronica.strip()})
                         c.execute(f"INSERT INTO facturas ({', '.join(cols_f)}) VALUES ({', '.join(['%s'] * len(cols_f))})", tuple(vals_f))
 
                         # Directorio de terceros (con savepoint para no abortar la transacción si falla)
@@ -1366,24 +1682,14 @@ elif selected_menu in ["🛒 Factura de Compras", "🛒 Compras y Gastos"]:
                         except Exception:
                             c.execute("ROLLBACK TO SAVEPOINT sp_terc")
 
-                        # Entradas de inventario: una por cada línea (costo promedio ponderado)
+                        # Entradas de inventario: una por cada línea (costo promedio ponderado) + bitácora del Kárdex
                         n_lineas_guardadas = 0
                         if es_inventario and lineas:
                             costos_final = repartir_costos([l["total"] for l in lineas], base_inventario)
+                            mov_c = mk_mov(selected_emp_id, fecha_fac, fac_id, num_fac.strip(), f"Compra {num_fac.strip()} - {prov_nombre.strip()}")
                             for lin, costo_lin in zip(lineas, costos_final):
-                                c.execute("SELECT existencia, costo_promedio FROM productos WHERE id = %s", (lin["pid"],))
-                                p_row = c.fetchone()
-                                if not p_row:
-                                    raise ValueError(f"El producto «{lin['label']}» ya no existe en el catálogo.")
-                                stock_actual = float(p_row[0] or 0)
-                                costo_actual = float(p_row[1] or 0)
-                                nuevo_stock = stock_actual + lin["cant"]
-                                nuevo_costo_prom = round(((stock_actual * costo_actual) + costo_lin) / nuevo_stock, 2) if nuevo_stock > 0 else round(costo_lin / lin["cant"], 2)
-                                c.execute("UPDATE productos SET existencia = %s, costo_promedio = %s WHERE id = %s", (nuevo_stock, nuevo_costo_prom, lin["pid"]))
-                                if st.session_state.get("schema_items"):
-                                    c.execute("""INSERT INTO factura_items (id, factura_id, empresa_id, producto_id, descripcion, cantidad, costo_total, created_at)
-                                                 VALUES (%s, %s, %s, %s, %s, %s, %s, %s)""",
-                                              (f"fi-{uuid.uuid4().hex[:12]}", fac_id, str(selected_emp_id), str(lin["pid"]), lin["label"], float(lin["cant"]), float(costo_lin), now_str))
+                                aplicar_linea_kardex(c, lin["pid"], lin["cant"], costo_lin, mov=mov_c, tipo="ENTRADA")
+                                insertar_item_factura(c, fac_id, selected_emp_id, lin, costo_lin, now_str)
                                 n_lineas_guardadas += 1
 
                         # Asiento contable en la misma transacción
@@ -1584,8 +1890,8 @@ elif selected_menu in ["🛒 Factura de Compras", "🛒 Compras y Gastos"]:
                                         if abs(sum(costos_old) - base_inv_new) > 0.005:
                                             nuevos = repartir_costos(costos_old, base_inv_new)
                                             for (iid, pid_i, cant_i, co_i), co_new in zip(items_ce, nuevos):
-                                                revertir_linea_kardex(c, pid_i, cant_i, co_i)
-                                                aplicar_linea_kardex(c, pid_i, cant_i, co_new)
+                                                revertir_linea_kardex(c, pid_i, cant_i, co_i, mov=mk_mov(selected_emp_id, ce_fecha, sel_edit, ce_num.strip(), "Reajuste de costo por edición de compra"), tipo="AJUSTE COSTO (-)")
+                                                aplicar_linea_kardex(c, pid_i, cant_i, co_new, mov=mk_mov(selected_emp_id, ce_fecha, sel_edit, ce_num.strip(), "Reajuste de costo por edición de compra"), tipo="AJUSTE COSTO (+)")
                                                 c.execute("UPDATE factura_items SET costo_total = %s WHERE id = %s", (float(co_new), iid))
                                             aviso_kardex = " · Costo del Kárdex recalculado."
                                 conn.commit()
@@ -1672,13 +1978,13 @@ elif selected_menu in ["🛒 Factura de Compras", "🛒 Compras y Gastos"]:
                                     now_aj = datetime.now().isoformat()
                                     for iid in quitar_ids:
                                         fila_q = items_aj[items_aj["id"] == iid].iloc[0]
-                                        revertir_linea_kardex(c, fila_q["producto_id"], fila_q["cantidad"], fila_q["costo_total"])
+                                        revertir_linea_kardex(c, fila_q["producto_id"], fila_q["cantidad"], fila_q["costo_total"],
+                                                  mov=mk_mov(selected_emp_id, hoy_gt(), sel_aj, str(row_aj.get("numero_factura") or ""), "Ajuste de Kárdex: línea quitada"), tipo="AJUSTE (-)")
                                         c.execute("DELETE FROM factura_items WHERE id = %s AND empresa_id = %s", (iid, str(selected_emp_id)))
                                     for lin, costo_lin in zip(lineas_aj, costos_aj):
-                                        aplicar_linea_kardex(c, lin["pid"], lin["cant"], costo_lin)
-                                        c.execute("""INSERT INTO factura_items (id, factura_id, empresa_id, producto_id, descripcion, cantidad, costo_total, created_at)
-                                                     VALUES (%s, %s, %s, %s, %s, %s, %s, %s)""",
-                                                  (f"fi-{uuid.uuid4().hex[:12]}", sel_aj, str(selected_emp_id), str(lin["pid"]), lin["label"], float(lin["cant"]), float(costo_lin), now_aj))
+                                        aplicar_linea_kardex(c, lin["pid"], lin["cant"], costo_lin,
+                                                 mov=mk_mov(selected_emp_id, hoy_gt(), sel_aj, str(row_aj.get("numero_factura") or ""), "Ajuste de Kárdex: línea agregada"), tipo="AJUSTE (+)")
+                                        insertar_item_factura(c, sel_aj, selected_emp_id, lin, costo_lin, now_aj)
                                     conn.commit()
                                     conn.close()
                                     st.session_state["aj_lineas"] = []
@@ -1715,13 +2021,8 @@ elif selected_menu in ["🛒 Factura de Compras", "🛒 Compras y Gastos"]:
                         if st.session_state.get("schema_items"):
                             c.execute("SELECT producto_id, cantidad, costo_total FROM factura_items WHERE factura_id = %s AND empresa_id = %s", (del_c_id, str(selected_emp_id)))
                             for pid_i, cant_i, costo_i in c.fetchall():
-                                c.execute("SELECT existencia, costo_promedio FROM productos WHERE id = %s", (pid_i,))
-                                pr = c.fetchone()
-                                if pr:
-                                    ex_a, co_a = float(pr[0] or 0), float(pr[1] or 0)
-                                    ex_n = max(ex_a - float(cant_i or 0), 0.0)
-                                    co_n = round(max((ex_a * co_a - float(costo_i or 0)) / ex_n, 0.0), 2) if ex_n > 0 else co_a
-                                    c.execute("UPDATE productos SET existencia = %s, costo_promedio = %s WHERE id = %s", (ex_n, co_n, pid_i))
+                                revertir_linea_kardex(c, pid_i, cant_i, costo_i,
+                                                      mov=mk_mov(selected_emp_id, hoy_gt(), del_c_id, (row_f[0] if row_f else ""), "Anulación de compra"), tipo="ANULA ENTRADA")
                             c.execute("DELETE FROM factura_items WHERE factura_id = %s AND empresa_id = %s", (del_c_id, str(selected_emp_id)))
                         c.execute("DELETE FROM facturas WHERE id = %s AND empresa_id = %s", (del_c_id, str(selected_emp_id)))
                         conn.commit()
@@ -1738,6 +2039,10 @@ elif selected_menu in ["📈 Factura de Ventas", "📈 Facturación de Ventas"]:
     if not selected_emp_id: st.stop()
     st.title(f"📈 Facturación de Ventas Emitidas — {selected_empresa_info[1]}")
 
+    for k_v, d_v in (("v_nonce", 0), ("v_lineas", []), ("v_line_nonce", 0)):
+        if k_v not in st.session_state:
+            st.session_state[k_v] = d_v
+
     conn = get_db_connection()
     c = conn.cursor()
     c.execute("SELECT codigo, nombre FROM nomenclatura WHERE empresa_id = %s AND tipo = 'Ingreso' ORDER BY codigo", (str(selected_emp_id),))
@@ -1750,194 +2055,265 @@ elif selected_menu in ["📈 Factura de Ventas", "📈 Facturación de Ventas"]:
 
     opciones_haber = [f"{r[0]} - {r[1]}" for r in cuentas_ing]
     opciones_debe = [f"{r[0]} - {r[1]}" for r in cuentas_cobro]
+    productos_v = leer_productos()
 
     t_emitir, t_historial = st.tabs(["➕ Emitir Factura de Venta", "📋 Modificar / Corregir Factura"])
 
+    # ------------------------------------------------------------------ EMITIR
     with t_emitir:
+        if st.session_state.get("v_flash"):
+            st.success(st.session_state.pop("v_flash"))
+
         modo_ingreso_v = st.radio("Método de Ingreso de Venta:", ["✍️ Ingreso Manual", "📄 Carga Inteligente PDF (FEL SAT)"], horizontal=True, key="modo_v_rad")
 
         pre_v = {}
-        dyn_v_key = "v_init"
+        sig_v = "manual"
         if modo_ingreso_v == "📄 Carga Inteligente PDF (FEL SAT)":
             pre_v, sig_v = cargar_dte_ui("Sube la Factura FEL de Venta (PDF o XML):", "pdf_venta_sat")
-            if sig_v != "manual":
-                dyn_v_key = f"v_{sig_v}"
+        base_v = f"{st.session_state.v_nonce}_{sig_v}"
 
+        SENT_CLI = "-- Ingresar Manualmente / Usar PDF --"
         dict_clis = {f"{r[1]} (NIT: {r[0]})": (r[1], r[0]) for r in cli_corp}
-        cli_sel = st.selectbox("Seleccionar Cliente Corporativo (Opcional):", ["-- Ingresar Manualmente / Usar PDF --"] + list(dict_clis.keys()), key=f"sel_cli_{dyn_v_key}")
+        cli_sel = st.selectbox("Seleccionar Cliente Corporativo (Opcional):", [SENT_CLI] + list(dict_clis.keys()), key=f"sel_cli_{base_v}")
+        csig = hashlib.md5(cli_sel.encode()).hexdigest()[:6]
 
-        val_nom_def = dict_clis[cli_sel][0] if cli_sel != "-- Ingresar Manualmente / Usar PDF --" else (pre_v.get("receptor_nombre") or "CONSUMIDOR FINAL")
-        val_nit_def = dict_clis[cli_sel][1] if cli_sel != "-- Ingresar Manualmente / Usar PDF --" else (pre_v.get("receptor_nit") or "CF")
+        val_nom_def = dict_clis[cli_sel][0] if cli_sel != SENT_CLI else (pre_v.get("receptor_nombre") or "CONSUMIDOR FINAL")
+        val_nit_def = dict_clis[cli_sel][1] if cli_sel != SENT_CLI else (pre_v.get("receptor_nit") or "CF")
 
-        with st.form("form_venta_oficial"):
-            c1, c2, c3 = st.columns(3)
-            num_fac = c1.text_input("Número Factura / DTE Emitido *", value=pre_v.get("numero_dte", ""), key=f"fv_num_{dyn_v_key}")
-            serie = c2.text_input("Serie", value=pre_v.get("serie", ""), key=f"fv_ser_{dyn_v_key}")
-            fecha_fac = c3.date_input("Fecha de Emisión", value=pre_v.get("fecha") or hoy_gt(), key=f"fv_fec_{dyn_v_key}")
+        c1, c2, c3 = st.columns(3)
+        num_fac = c1.text_input("Número Factura / DTE Emitido *", value=pre_v.get("numero_dte", ""), key=f"fv_num_{base_v}")
+        serie = c2.text_input("Serie", value=pre_v.get("serie", ""), key=f"fv_ser_{base_v}")
+        fecha_fac = c3.date_input("Fecha de Emisión", value=pre_v.get("fecha") or hoy_gt(), key=f"fv_fec_{base_v}")
+        firma_v = st.text_input("Firma electrónica (FEL)", value=pre_v.get("firma_electronica", ""), key=f"fv_firma_{base_v}")
 
-            c4, c5 = st.columns(2)
-            cli_nombre = c4.text_input("Nombre / Razón Social del Cliente *", value=val_nom_def, key=f"fv_cli_nom_{dyn_v_key}")
-            cli_nit = c5.text_input("NIT del Cliente *", value=val_nit_def, key=f"fv_cli_nit_{dyn_v_key}")
+        c4, c5 = st.columns(2)
+        cli_nombre = c4.text_input("Nombre / Razón Social del Cliente *", value=val_nom_def, key=f"fv_cli_nom_{base_v}_{csig}")
+        cli_nit = c5.text_input("NIT del Cliente *", value=val_nit_def, key=f"fv_cli_nit_{base_v}_{csig}")
 
-            st.markdown("---")
-            c6, c7 = st.columns(2)
+        st.markdown("---")
+        tipo_op = st.radio("Tipo de operación:", ["🛍️ Bien (descarga del Kárdex)", "🛠️ Servicio"], horizontal=True, key="fv_tipoop")
+        es_bien = tipo_op.startswith("🛍️")
+        lineas_v = []
+        if es_bien:
+            lineas_v = ui_lineas_kardex("fv", "v_lineas", "v_line_nonce", "v_prod_sel", productos_v, selected_emp_id, modo="venta")
 
-            # Selector de Tipo de Cobro / Forma de Pago
-            forma_cobro_v = c6.selectbox("Tipo de Pago / Cobro:", [
-                "Contado - Efectivo (Caja General)",
-                "Contado - Transferencia / Depósito (Bancos)",
-                "Contado - Tarjeta / POS (Tarjetas por Cobrar)",
-                "Crédito (Cuentas por Cobrar - Clientes)"
-            ], key=f"fv_fcobro_{dyn_v_key}")
+        st.markdown("---")
+        c6, c7 = st.columns(2)
+        forma_cobro_v = c6.selectbox("Tipo de Pago / Cobro:", [
+            "Contado - Efectivo (Caja General)",
+            "Contado - Transferencia / Depósito (Bancos)",
+            "Contado - Tarjeta / POS (Tarjetas por Cobrar)",
+            "Crédito (Cuentas por Cobrar - Clientes)"
+        ], key="fv_fcobro")
+        es_cred_v = forma_cobro_v.startswith("Crédito")
+        if "Bancos" in forma_cobro_v:
+            cod_dd = "1.1.01.02"
+        elif "Tarjeta" in forma_cobro_v:
+            cod_dd = "1.1.01.03"
+        elif es_cred_v:
+            cod_dd = "1.1.02.01"
+        else:
+            cod_dd = "1.1.01.01"
+        lista_debe_v = opciones_debe if opciones_debe else ["1.1.01.01 - Caja General (Efectivo)"]
+        idx_d = next((i for i, x in enumerate(lista_debe_v) if cod_dd in x), 0)
 
-            # Asignación automática o selección de cuenta Debe
-            if "Bancos" in forma_cobro_v:
-                idx_d = next((i for i, x in enumerate(opciones_debe) if "1.1.01.02" in x), 0)
-            elif "Tarjeta" in forma_cobro_v:
-                idx_d = next((i for i, x in enumerate(opciones_debe) if "1.1.01.03" in x), 0)
-            elif "Crédito" in forma_cobro_v:
-                idx_d = next((i for i, x in enumerate(opciones_debe) if "1.1.02.01" in x), 0)
-            else:
-                idx_d = next((i for i, x in enumerate(opciones_debe) if "1.1.01.01" in x), 0)
+        comprobante_credito = ""
+        if es_cred_v:
+            cuenta_debe_cobro = lista_debe_v[idx_d] if cod_dd in lista_debe_v[idx_d] else "1.1.02.01 - Clientes / Cuentas por Cobrar"
+            c6.info(f"Se enviará a Cuentas por Cobrar: {cuenta_debe_cobro}")
+            comprobante_credito = st.text_input("Comprobante / referencia de crédito", key=f"fv_comp_{base_v}",
+                                                help="Número de comprobante, orden de compra o referencia del crédito otorgado al cliente.")
+        else:
+            cuenta_debe_cobro = c6.selectbox("Cuenta de Cobro / DEBE (Destino) *", lista_debe_v, index=idx_d, key=f"fv_cdebe_{cod_dd}")
 
-            cuenta_debe_cobro = c6.selectbox("Cuenta de Cobro / DEBE (Destino) *", opciones_debe if opciones_debe else ["1.1.01.01 - Caja General (Efectivo)"], index=idx_d, key=f"fv_cdebe_{dyn_v_key}")
-
-            idx_haber_def = 0
+        idx_haber_def = 0
+        if es_bien:
+            idx_haber_def = next((i for i, x in enumerate(opciones_haber) if "4.1.01.01" in x), 0)
+        else:
             for idx, item in enumerate(opciones_haber):
                 if "4.1.01.03" in item or "Transporte" in item:
                     idx_haber_def = idx
                     break
                 elif "4.1.01.01" in item:
                     idx_haber_def = idx
-            cuenta_haber_ingreso = c7.selectbox("Cuenta de Ingreso / HABER *", opciones_haber if opciones_haber else ["4.1.01.03 - Servicios de Transporte y Fletes"], index=idx_haber_def, key=f"fv_chaber_{dyn_v_key}")
+        cuenta_haber_ingreso = c7.selectbox("Cuenta de Ingreso / HABER *", opciones_haber if opciones_haber else ["4.1.01.03 - Servicios de Transporte y Fletes"],
+                                            index=idx_haber_def, key=f"fv_chaber_{int(es_bien)}")
 
-            # Monto total ingresado (se desglosa automáticamente)
-            val_total_v = float(pre_v.get("total", 0.0) or 300.0)
-            monto_total_fac = st.number_input("Monto Total Factura (Q) *", min_value=0.0, step=50.0, format="%.2f", value=val_total_v, key=f"fv_tot_{dyn_v_key}")
+        # Monto total ingresado (se desglosa automáticamente)
+        val_total_v = float(pre_v.get("total", 0.0) or 300.0)
+        monto_total_fac = st.number_input("Monto Total Factura (Q) *", min_value=0.0, step=50.0, format="%.2f", value=val_total_v, key=f"fv_tot_{base_v}")
 
-            es_pequeno = st.checkbox("¿Régimen Pequeño Contribuyente? (No genera débito fiscal IVA)", value=pre_v.get("es_pequeno", True), key=f"fv_espeq_{dyn_v_key}")
+        es_pequeno = st.checkbox("¿Régimen Pequeño Contribuyente? (No genera débito fiscal IVA)", value=pre_v.get("es_pequeno", True), key=f"fv_espeq_{base_v}")
 
-            r1, r2 = st.columns(2)
-            aplica_isr = r1.checkbox("Cliente practicó Retención de ISR", value=False, key=f"fv_chkisr_{dyn_v_key}")
-            tipo_isr = r1.selectbox("Tasa ISR Retenida", ["No Aplica", "5% General", "7% Excedente (Sobre Q30k)"], key=f"fv_tisr_{dyn_v_key}")
+        r1, r2 = st.columns(2)
+        aplica_isr = r1.checkbox("Cliente practicó Retención de ISR", value=False, key=f"fv_chkisr_{base_v}")
+        tipo_isr = r1.selectbox("Tasa ISR Retenida", ["No Aplica", "5% General", "7% Excedente (Sobre Q30k)"], key=f"fv_tisr_{base_v}")
+        aplica_iva = r2.checkbox("Cliente practicó Retención de IVA", value=False, key=f"fv_chkiva_{base_v}")
+        tipo_iva = r2.selectbox("Tasa IVA Retenida", ["No Aplica / No es Agente Retenedor", "15% Retención IVA (Decreto 20-2006)", "100% Retención Total IVA"], key=f"fv_tiva_{base_v}")
 
-            aplica_iva = r2.checkbox("Cliente practicó Retención de IVA", value=False, key=f"fv_chkiva_{dyn_v_key}")
-            tipo_iva = r2.selectbox("Tasa IVA Retenida", ["No Aplica / No es Agente Retenedor", "15% Retención IVA (Decreto 20-2006)", "100% Retención Total IVA"], key=f"fv_tiva_{dyn_v_key}")
+        tot_v = float(monto_total_fac)
+        if es_pequeno:
+            sub_v = tot_v
+            iva_v = 0.0
+        else:
+            sub_v = round(tot_v / 1.12, 2)
+            iva_v = round(tot_v - sub_v, 2)
 
-            tot_v = float(monto_total_fac)
-            if es_pequeno:
-                sub_v = tot_v
-                iva_v = 0.0
+        t_isr_c, m_isr_c = (0.0, 0.0)
+        if aplica_isr and sub_v >= LIMITE_RETENCION_ISR and tipo_isr != "No Aplica":
+            t_isr_c, m_isr_c = calc_isr(sub_v, tipo_isr)
+        t_iva_c, m_iva_c = (0.0, 0.0)
+        if aplica_iva and "No Aplica" not in tipo_iva:
+            t_iva_c, m_iva_c = calc_iva_retenido(iva_v, tipo_iva)
+        t_isr_v, m_isr_v, t_iva_v, m_iva_v = t_isr_c, m_isr_c, t_iva_c, m_iva_c
+
+        # ---- Constancia de retención (número, fecha y monto) ----
+        const_num, const_fecha = "", ""
+        if aplica_isr or aplica_iva:
+            st.markdown("**🧾 Constancia de retención practicada por el cliente**")
+            k1, k2, k3, k4 = st.columns(4)
+            const_num = k1.text_input("No. de constancia", key=f"fv_cnum_{base_v}").strip()
+            const_fecha = str(k2.date_input("Fecha de constancia", value=fecha_fac, key=f"fv_cfec_{base_v}"))
+            if aplica_isr:
+                m_isr_v = float(k3.number_input("Monto ISR retenido Q", min_value=0.0, step=1.0, format="%.2f", value=float(m_isr_c), key=f"fv_cisr_{base_v}_{m_isr_c}"))
+                t_isr_v = t_isr_c if abs(m_isr_v - m_isr_c) < 0.005 else (round(m_isr_v / sub_v, 4) if sub_v > 0 else 0.0)
+            if aplica_iva:
+                m_iva_v = float(k4.number_input("Monto IVA retenido Q", min_value=0.0, step=1.0, format="%.2f", value=float(m_iva_c), key=f"fv_civa_{base_v}_{m_iva_c}"))
+                t_iva_v = t_iva_c if abs(m_iva_v - m_iva_c) < 0.005 else (round(m_iva_v / iva_v, 4) if iva_v > 0 else 0.0)
+            st.caption(f"Monto total de la constancia: Q {m_isr_v + m_iva_v:,.2f}")
+
+        liq_v = round(tot_v - m_isr_v - m_iva_v, 2)
+
+        # ---- Artículos vendidos: existencias y costo de ventas ----
+        costo_estimado = 0.0
+        permitir_neg = False
+        if es_bien and lineas_v:
+            mapa_prod = {str(r['id']): (num_seguro(r['existencia']), num_seguro(r['costo_promedio'])) for _, r in productos_v.iterrows()}
+            requerido = {}
+            filas_costo = []
+            for lin in lineas_v:
+                requerido[str(lin["pid"])] = requerido.get(str(lin["pid"]), 0.0) + lin["cant"]
+                ex_l, co_l = mapa_prod.get(str(lin["pid"]), (0.0, 0.0))
+                costo_estimado += lin["cant"] * co_l
+                filas_costo.append({"Artículo": lin["label"], "Cantidad": lin["cant"], "Existencia": ex_l,
+                                    "Costo promedio (Q)": co_l, "Costo de venta (Q)": round(lin["cant"] * co_l, 2)})
+            costo_estimado = round(costo_estimado, 2)
+            st.markdown("**Costo de ventas (al costo promedio del Kárdex):**")
+            st.dataframe(pd.DataFrame(filas_costo), use_container_width=True)
+            faltantes_stock = [f"{lin['label']}: pides {requerido[str(lin['pid'])]:,.2f} y hay {mapa_prod.get(str(lin['pid']), (0.0, 0.0))[0]:,.2f}"
+                               for lin in lineas_v if requerido[str(lin["pid"])] > mapa_prod.get(str(lin["pid"]), (0.0, 0.0))[0] + 1e-9]
+            if faltantes_stock:
+                st.warning("⚠️ Existencias insuficientes: " + " | ".join(sorted(set(faltantes_stock))))
+                permitir_neg = st.checkbox("Permitir existencias negativas en el Kárdex", value=False, key=f"fv_neg_{base_v}")
+        elif es_bien:
+            st.warning("⚠️ Marcaste «Bien» pero no agregaste artículos: no se descargará el Kárdex ni se registrará costo de ventas.")
+
+        st.markdown(f"**Base Imponible (Sin IVA):** Q {sub_v:,.2f} | **IVA Débito Fiscal:** Q {iva_v:,.2f} | **Total:** Q {tot_v:,.2f} | **Líquido a Recibir:** Q {liq_v:,.2f}")
+
+        asiento_preview = [
+            {"Cuenta": cuenta_debe_cobro, "DEBE": f"Q {liq_v:,.2f}", "HABER": "Q 0.00"},
+            {"Cuenta": cuenta_haber_ingreso, "DEBE": "Q 0.00", "HABER": f"Q {sub_v:,.2f}"}
+        ]
+        if m_isr_v > 0:
+            asiento_preview.append({"Cuenta": "1.1.03.02 - ISR Retenido por Acreditar", "DEBE": f"Q {m_isr_v:,.2f}", "HABER": "Q 0.00"})
+        if m_iva_v > 0:
+            asiento_preview.append({"Cuenta": "1.1.03.03 - Constancias Retención IVA", "DEBE": f"Q {m_iva_v:,.2f}", "HABER": "Q 0.00"})
+        if iva_v > 0:
+            asiento_preview.append({"Cuenta": "2.1.02.01 - IVA por Pagar (Débito Fiscal)", "DEBE": "Q 0.00", "HABER": f"Q {iva_v:,.2f}"})
+        if costo_estimado > 0:
+            asiento_preview.append({"Cuenta": "5.1.01.01 - Costo de Ventas", "DEBE": f"Q {costo_estimado:,.2f}", "HABER": "Q 0.00"})
+            asiento_preview.append({"Cuenta": "1.1.04.01 - Inventario de Mercaderías", "DEBE": "Q 0.00", "HABER": f"Q {costo_estimado:,.2f}"})
+        st.table(pd.DataFrame(asiento_preview))
+
+        if st.button("Guardar Factura de Venta y Asentar", type="primary", key="btn_save_v"):
+            hay_faltante = bool(es_bien and lineas_v and faltantes_stock and not permitir_neg)
+            if not num_fac.strip() or not cli_nombre.strip() or not cli_nit.strip() or tot_v <= 0:
+                st.error("⚠️ Completa los campos obligatorios: Número DTE, Cliente, NIT y Monto mayor a 0.")
+            elif liq_v < 0:
+                st.error("Las retenciones no pueden superar el total de la factura.")
+            elif hay_faltante:
+                st.error("Existencias insuficientes: ajusta las cantidades o marca «Permitir existencias negativas».")
             else:
-                sub_v = round(tot_v / 1.12, 2)
-                iva_v = round(tot_v - sub_v, 2)
+                conn = None
+                try:
+                    conn = get_db_connection()
+                    c = conn.cursor()
+                    now_str = datetime.now().isoformat()
+                    fac_id = f"fac-v-{int(datetime.now().timestamp())}-{uuid.uuid4().hex[:6]}"
+                    num_s, cli_s = num_fac.strip(), cli_nombre.strip()
 
-            m_isr_v = 0.0
-            t_isr_v = 0.0
-            if aplica_isr and sub_v >= LIMITE_RETENCION_ISR and tipo_isr != "No Aplica":
-                t_isr_v, m_isr_v = calc_isr(sub_v, tipo_isr)
+                    cols_f = ["id", "empresa_id", "tipo", "numero_factura", "serie", "fecha", "tercero_nombre", "tercero_nit",
+                              "descripcion", "tipo_gasto_ingreso", "subtotal", "iva", "total",
+                              "aplica_ret_isr", "tasa_ret_isr", "monto_ret_isr", "aplica_ret_iva", "tasa_ret_iva", "monto_ret_iva",
+                              "total_a_pagar_cobrar", "saldo_pendiente", "estado_pago", "created_by", "created_at",
+                              "cuenta_nomenclatura", "cuenta_pago", "forma_pago"]
+                    vals_f = [fac_id, str(selected_emp_id), "VENTA", num_s, serie.strip(), str(fecha_fac), cli_s, cli_nit.strip().upper(),
+                              "Venta de Bienes" if es_bien else "Venta / Transporte", "Ingreso",
+                              float(sub_v), float(iva_v), float(tot_v),
+                              1 if m_isr_v > 0 else 0, float(t_isr_v), float(m_isr_v),
+                              1 if m_iva_v > 0 else 0, float(t_iva_v), float(m_iva_v),
+                              float(liq_v), float(liq_v if es_cred_v else 0.0), "PENDIENTE" if es_cred_v else "PAGADO",
+                              str(curr_u['username']), now_str,
+                              str(cuenta_haber_ingreso), str(cuenta_debe_cobro), str(forma_cobro_v)]
+                    agregar_columnas_extra(cols_f, vals_f, {
+                        "firma_electronica": firma_v.strip(), "constancia_retencion": const_num, "constancia_fecha": const_fecha,
+                        "constancia_monto": round(m_isr_v + m_iva_v, 2), "comprobante_credito": comprobante_credito.strip()})
+                    c.execute(f"INSERT INTO facturas ({', '.join(cols_f)}) VALUES ({', '.join(['%s'] * len(cols_f))})", tuple(vals_f))
 
-            m_iva_v = 0.0
-            t_iva_v = 0.0
-            if aplica_iva and iva_v > 0 and "No Aplica" not in tipo_iva:
-                t_iva_v, m_iva_v = calc_iva_retenido(iva_v, tipo_iva)
-
-            liq_v = round(tot_v - m_isr_v - m_iva_v, 2)
-
-            st.markdown(f"**Base Imponible (Sin IVA):** Q {sub_v:,.2f} | **IVA Débito Fiscal:** Q {iva_v:,.2f} | **Total:** Q {tot_v:,.2f} | **Líquido a Recibir:** Q {liq_v:,.2f}")
-
-            asiento_preview = [
-                {"Cuenta": cuenta_debe_cobro, "DEBE": f"Q {liq_v:,.2f}", "HABER": "Q 0.00"},
-                {"Cuenta": cuenta_haber_ingreso, "DEBE": "Q 0.00", "HABER": f"Q {sub_v:,.2f}"}
-            ]
-            if m_isr_v > 0:
-                asiento_preview.append({"Cuenta": "1.1.03.02 - ISR Retenido por Acreditar", "DEBE": f"Q {m_isr_v:,.2f}", "HABER": "Q 0.00"})
-            if m_iva_v > 0:
-                asiento_preview.append({"Cuenta": "1.1.03.03 - Constancias Retención IVA", "DEBE": f"Q {m_iva_v:,.2f}", "HABER": "Q 0.00"})
-            if iva_v > 0:
-                asiento_preview.append({"Cuenta": "2.1.02.01 - IVA por Pagar (Débito Fiscal)", "DEBE": "Q 0.00", "HABER": f"Q {iva_v:,.2f}"})
-            st.table(pd.DataFrame(asiento_preview))
-
-            btn_guardar_v = st.form_submit_button("Guardar Factura de Venta y Asentar", type="primary")
-
-            if btn_guardar_v:
-                if not num_fac.strip() or not cli_nombre.strip() or not cli_nit.strip() or tot_v <= 0:
-                    st.error("⚠️ Completa los campos obligatorios: Número DTE, Cliente, NIT y Monto mayor a 0.")
-                else:
+                    c.execute("SAVEPOINT sp_terc_v")
                     try:
-                        conn = get_db_connection()
-                        c = conn.cursor()
-                        now_str = datetime.now().isoformat()
-                        fac_id = f"fac-v-{int(datetime.now().timestamp())}"
-                        es_cred_v = forma_cobro_v.startswith("Crédito")
-
                         c.execute("""
-                            INSERT INTO facturas (
-                                id, empresa_id, tipo, numero_factura, serie, fecha,
-                                tercero_nombre, tercero_nit, descripcion, tipo_gasto_ingreso,
-                                subtotal, iva, total, aplica_ret_isr, tasa_ret_isr, monto_ret_isr,
-                                aplica_ret_iva, tasa_ret_iva, monto_ret_iva, total_a_pagar_cobrar,
-                                saldo_pendiente, estado_pago, created_by, created_at,
-                                cuenta_nomenclatura, cuenta_pago, forma_pago
-                            ) VALUES (%s, %s, 'VENTA', %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-                        """, (
-                            fac_id, str(selected_emp_id), str(num_fac).strip(), str(serie).strip(), str(fecha_fac),
-                            str(cli_nombre).strip(), str(cli_nit).strip().upper(), "Venta / Transporte", "Ingreso",
-                            float(sub_v), float(iva_v), float(tot_v),
-                            1 if m_isr_v > 0 else 0, float(t_isr_v), float(m_isr_v),
-                            1 if m_iva_v > 0 else 0, float(t_iva_v), float(m_iva_v),
-                            float(liq_v), float(liq_v if es_cred_v else 0.0), "PENDIENTE" if es_cred_v else "PAGADO",
-                            str(curr_u['username']), str(now_str),
-                            str(cuenta_haber_ingreso), str(cuenta_debe_cobro), str(forma_cobro_v)
-                        ))
+                            INSERT INTO terceros_corporativos (id, nit, nombre, tipo, direccion, telefono, email, created_at)
+                            VALUES (%s, %s, %s, 'CLIENTE', 'Ciudad', '', '', %s)
+                            ON CONFLICT (nit) DO UPDATE SET nombre = EXCLUDED.nombre
+                        """, (f"terc-{int(datetime.now().timestamp())}-{uuid.uuid4().hex[:4]}", cli_nit.strip().upper(), cli_s, now_str))
+                        c.execute("RELEASE SAVEPOINT sp_terc_v")
+                    except Exception:
+                        c.execute("ROLLBACK TO SAVEPOINT sp_terc_v")
 
-                        c.execute("SAVEPOINT sp_terc_v")
-                        try:
-                            c.execute("""
-                                INSERT INTO terceros_corporativos (id, nit, nombre, tipo, direccion, telefono, email, created_at)
-                                VALUES (%s, %s, %s, 'CLIENTE', 'Ciudad', '', '', %s)
-                                ON CONFLICT (nit) DO UPDATE SET nombre = EXCLUDED.nombre
-                            """, (f"terc-{int(datetime.now().timestamp())}", str(cli_nit).strip().upper(), str(cli_nombre).strip(), str(now_str)))
-                            c.execute("RELEASE SAVEPOINT sp_terc_v")
-                        except Exception:
-                            c.execute("ROLLBACK TO SAVEPOINT sp_terc_v")
+                    # Asiento de la venta (con constancia de retención)
+                    registrar_partida_venta(c, selected_emp_id, fecha_fac, cuenta_debe_cobro, cuenta_haber_ingreso, sub_v, iva_v,
+                                            m_isr_v, m_iva_v, liq_v, num_s, cli_s, now_str, const_num=const_num, const_fecha=const_fecha)
 
-                        c.execute("SELECT COALESCE(MAX(partida_no), 0) + 1 FROM libro_diario WHERE empresa_id = %s", (str(selected_emp_id),))
-                        p_no = int(c.fetchone()[0])
-                        glosa = f"Factura Venta {str(num_fac).strip()} a {str(cli_nombre).strip()}"
+                    # Descarga del Kárdex + costo de ventas
+                    costo_real, n_art = 0.0, 0
+                    if es_bien and lineas_v:
+                        mov_v = mk_mov(selected_emp_id, fecha_fac, fac_id, num_s, f"Venta {num_s} - {cli_s}")
+                        for lin in lineas_v:
+                            costo_lin = aplicar_salida_kardex(c, lin["pid"], lin["cant"], mov_v, tipo="SALIDA")
+                            costo_real += costo_lin
+                            insertar_item_factura(c, fac_id, selected_emp_id, lin, costo_lin, now_str, precio_total=lin["total"])
+                            n_art += 1
+                        registrar_costo_venta(c, selected_emp_id, fecha_fac, num_s, cli_s, costo_real, now_str)
 
-                        cod_d, nom_d = cuenta_debe_cobro.split(" - ", 1) if " - " in cuenta_debe_cobro else (cuenta_debe_cobro, cuenta_debe_cobro)
-                        cod_h, nom_h = cuenta_haber_ingreso.split(" - ", 1) if " - " in cuenta_haber_ingreso else (cuenta_haber_ingreso, cuenta_haber_ingreso)
-
-                        q_diario = """
-                            INSERT INTO libro_diario (empresa_id, partida_no, fecha, codigo_cuenta, nombre_cuenta, debe, haber, concepto, referencia_id, created_at)
-                            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-                        """
-                        c.execute(q_diario, (str(selected_emp_id), p_no, str(fecha_fac), str(cod_d), str(nom_d), float(liq_v), 0.0, glosa, str(num_fac).strip(), str(now_str)))
-                        if m_isr_v > 0:
-                            c.execute(q_diario, (str(selected_emp_id), p_no, str(fecha_fac), '1.1.03.02', 'ISR Retenido por Acreditar', float(m_isr_v), 0.0, glosa, str(num_fac).strip(), str(now_str)))
-                        if m_iva_v > 0:
-                            c.execute(q_diario, (str(selected_emp_id), p_no, str(fecha_fac), '1.1.03.03', 'Constancias Retención IVA', float(m_iva_v), 0.0, glosa, str(num_fac).strip(), str(now_str)))
-
-                        c.execute(q_diario, (str(selected_emp_id), p_no, str(fecha_fac), str(cod_h), str(nom_h), 0.0, float(sub_v), glosa, str(num_fac).strip(), str(now_str)))
-                        if iva_v > 0:
-                            c.execute(q_diario, (str(selected_emp_id), p_no, str(fecha_fac), '2.1.02.01', 'IVA por Pagar (Débito Fiscal)', 0.0, float(iva_v), glosa, str(num_fac).strip(), str(now_str)))
-
-                        conn.commit()
-                        conn.close()
-                        st.success("✅ Factura guardada y asentada exitosamente en todos los módulos.")
-                        st.rerun()
-                    except Exception as err:
-                        try:
+                    conn.commit()
+                    conn.close()
+                    st.session_state.v_nonce += 1
+                    st.session_state.v_lineas = []
+                    st.session_state.v_line_nonce += 1
+                    st.session_state.pop("v_prod_sel", None)
+                    st.session_state.v_flash = ("✅ Venta guardada y asentada"
+                                                + (f" · Kárdex descargado ({n_art} artículo(s)), costo de ventas Q{costo_real:,.2f}" if n_art else "")
+                                                + (f" · Constancia {const_num} registrada" if const_num else "")
+                                                + (" · Enviada a Cuentas por Cobrar." if es_cred_v else "."))
+                    st.rerun()
+                except Exception as err:
+                    try:
+                        if conn:
                             conn.rollback()
                             conn.close()
-                        except Exception:
-                            pass
-                        st.error(f"❌ Error al guardar en base de datos: {err}")
+                    except Exception:
+                        pass
+                    st.error(f"❌ Error al guardar en base de datos (no se guardó nada): {err}")
 
+    # ------------------------------------------------------------------ HISTORIAL / EDICIÓN
     with t_historial:
+        fc_v = st.session_state.get("fact_cols", set())
+        extra_sel = ", " + ", ".join(f"{col} AS {al}" if col in fc_v else f"NULL AS {al}"
+                                     for col, al in (("constancia_retencion", "_cnum"), ("constancia_fecha", "_cfec"),
+                                                     ("comprobante_credito", "_comp"), ("firma_electronica", "_firma")))
         conn = get_db_connection()
-        df_ventas = pd.read_sql_query("""
+        df_ventas = pd.read_sql_query(f"""
             SELECT id, fecha AS "Fecha", serie AS "Serie", numero_factura AS "No. DTE",
                    tercero_nombre AS "Cliente", tercero_nit AS "NIT", subtotal AS "Base (Q)", iva AS "IVA (Q)",
                    total AS "Total (Q)", total_a_pagar_cobrar AS "Líquido (Q)",
@@ -1945,9 +2321,9 @@ elif selected_menu in ["📈 Factura de Ventas", "📈 Facturación de Ventas"]:
                    forma_pago AS "Tipo Pago", estado_pago AS "Estado",
                    aplica_ret_isr AS _aisr, tasa_ret_isr AS _tisr, monto_ret_isr AS _misr,
                    aplica_ret_iva AS _aiva, tasa_ret_iva AS _tiva, monto_ret_iva AS _miva,
-                   saldo_pendiente AS _saldo
-            FROM facturas 
-            WHERE empresa_id = %s AND tipo = 'VENTA' 
+                   saldo_pendiente AS _saldo{extra_sel}
+            FROM facturas
+            WHERE empresa_id = %s AND tipo = 'VENTA'
             ORDER BY fecha DESC, created_at DESC
         """, conn, params=(str(selected_emp_id),))
         conn.close()
@@ -1957,6 +2333,10 @@ elif selected_menu in ["📈 Factura de Ventas", "📈 Facturación de Ventas"]:
 
             st.markdown("---")
             st.subheader("✏️ Modificar / Corregir Factura de Venta")
+            if st.session_state.get("v_flash_ok"):
+                st.success(st.session_state.pop("v_flash_ok"))
+            if st.session_state.get("v_flash_warn"):
+                st.warning(st.session_state.pop("v_flash_warn"))
 
             fac_edit_id = st.selectbox(
                 "Selecciona la factura de venta a editar:",
@@ -1967,188 +2347,177 @@ elif selected_menu in ["📈 Factura de Ventas", "📈 Facturación de Ventas"]:
 
             row_e = df_ventas[df_ventas['id'] == fac_edit_id].iloc[0]
             kx = str(fac_edit_id)   # las claves llevan el id para que cada factura muestre SUS propios datos
+            num_old, cli_old = str(row_e['No. DTE']).strip(), str(row_e['Cliente']).strip()
+            tot_old, iva_old, sub_old = num_seguro(row_e['Total (Q)']), num_seguro(row_e['IVA (Q)']), num_seguro(row_e['Base (Q)'])
+            m_isr_old, m_iva_old = num_seguro(row_e['_misr']), num_seguro(row_e['_miva'])
+            es_cred_old = str(row_e['Tipo Pago'] or "").startswith("Crédito")
 
-            tipos_isr_ed = ["No Aplica", "5% General", "7% Excedente (Sobre Q30k)"]
-            tipos_iva_ed = ["No Aplica / No es Agente Retenedor", "15% Retención IVA (Decreto 20-2006)", "100% Retención Total IVA"]
-            idx_isr_ed = 0
-            if num_seguro(row_e['_misr']) > 0:
-                idx_isr_ed = 2 if abs(num_seguro(row_e['_tisr']) - 0.07) < 0.0001 else 1
-            idx_iva_ed = 0
-            if num_seguro(row_e['_miva']) > 0:
-                idx_iva_ed = 2 if num_seguro(row_e['_tiva']) >= 0.99 else 1
+            try:
+                f_actual = datetime.strptime(str(row_e['Fecha'])[:10], "%Y-%m-%d").date()
+            except Exception:
+                f_actual = hoy_gt()
+            ce1, ce2, ce3 = st.columns(3)
+            edit_fecha = ce1.date_input("Fecha Correcta de Emisión *", value=f_actual, key=f"edit_v_fec_{kx}")
+            edit_num = ce2.text_input("Número Factura / No. DTE *", value=num_old, key=f"edit_v_num_{kx}")
+            edit_serie = ce3.text_input("Serie", value=str(row_e['Serie'] or ""), key=f"edit_v_ser_{kx}")
 
-            with st.form(f"form_editar_factura_venta_{kx}"):
-                ce1, ce2, ce3 = st.columns(3)
-                try:
-                    f_actual = datetime.strptime(str(row_e['Fecha']), "%Y-%m-%d").date()
-                except Exception:
-                    f_actual = hoy_gt()
-                edit_fecha = ce1.date_input("Fecha Correcta de Emisión *", value=f_actual, key=f"edit_v_fec_{kx}")
-                edit_num = ce2.text_input("Número Factura / No. DTE *", value=str(row_e['No. DTE']), key=f"edit_v_num_{kx}")
-                edit_serie = ce3.text_input("Serie", value=str(row_e['Serie'] or ""), key=f"edit_v_ser_{kx}")
+            ce4, ce5 = st.columns(2)
+            edit_cli = ce4.text_input("Cliente *", value=cli_old, key=f"edit_v_cli_{kx}")
+            edit_nit = ce5.text_input("NIT Cliente *", value=str(row_e['NIT']), key=f"edit_v_nit_{kx}")
+            edit_firma = st.text_input("Firma electrónica (FEL)", value=txt_seguro(row_e['_firma']), key=f"edit_v_firma_{kx}")
 
-                ce4, ce5 = st.columns(2)
-                edit_cli = ce4.text_input("Cliente *", value=str(row_e['Cliente']), key=f"edit_v_cli_{kx}")
-                edit_nit = ce5.text_input("NIT Cliente *", value=str(row_e['NIT']), key=f"edit_v_nit_{kx}")
+            st.markdown("---")
+            ce6, ce7 = st.columns(2)
+            idx_e_debe = 0
+            for i_d, it_d in enumerate(opciones_debe):
+                if str(row_e['Cuenta Cobro']) in it_d:
+                    idx_e_debe = i_d
+                    break
+            edit_cdebe = ce6.selectbox("Cuenta de Cobro / DEBE *", opciones_debe if opciones_debe else ["1.1.01.01 - Caja General (Efectivo)"], index=idx_e_debe, key=f"edit_v_cdebe_{kx}")
 
-                st.markdown("---")
-                ce6, ce7 = st.columns(2)
-                # Opciones de cuentas
-                idx_e_debe = 0
-                for i_d, it_d in enumerate(opciones_debe):
-                    if str(row_e['Cuenta Cobro']) in it_d:
-                        idx_e_debe = i_d; break
-                edit_cdebe = ce6.selectbox("Cuenta de Cobro / DEBE *", opciones_debe if opciones_debe else ["1.1.01.01 - Caja General (Efectivo)"], index=idx_e_debe, key=f"edit_v_cdebe_{kx}")
+            idx_e_haber = 0
+            for i_h, it_h in enumerate(opciones_haber):
+                if str(row_e['Cuenta Ingreso']) in it_h:
+                    idx_e_haber = i_h
+                    break
+            edit_chaber = ce7.selectbox("Cuenta de Ingreso / HABER *", opciones_haber if opciones_haber else ["4.1.01.03 - Servicios de Transporte y Fletes"], index=idx_e_haber, key=f"edit_v_chaber_{kx}")
 
-                idx_e_haber = 0
-                for i_h, it_h in enumerate(opciones_haber):
-                    if str(row_e['Cuenta Ingreso']) in it_h or "Transporte" in it_h:
-                        idx_e_haber = i_h; break
-                edit_chaber = ce7.selectbox("Cuenta de Ingreso / HABER *", opciones_haber if opciones_haber else ["4.1.01.03 - Servicios de Transporte y Fletes"], index=idx_e_haber, key=f"edit_v_chaber_{kx}")
+            edit_tot = float(st.number_input("Monto Total Factura (Q) *", min_value=0.0, step=50.0, format="%.2f", value=tot_old, key=f"edit_v_tot_{kx}"))
+            edit_es_peq = st.checkbox("¿Régimen Pequeño Contribuyente? (Sin IVA)", value=(iva_old == 0.0), key=f"edit_v_peq_{kx}")
 
-                edit_tot = st.number_input("Monto Total Factura (Q) *", min_value=0.0, step=50.0, format="%.2f", value=float(row_e['Total (Q)']), key=f"edit_v_tot_{kx}")
-                es_peq_actual = float(row_e['IVA (Q)']) == 0.0
-                edit_es_peq = st.checkbox("¿Régimen Pequeño Contribuyente? (Sin IVA)", value=es_peq_actual, key=f"edit_v_peq_{kx}")
+            st.markdown("**🧾 Retenciones y constancia**")
+            er1, er2, er3, er4 = st.columns(4)
+            edit_m_isr = float(er1.number_input("ISR retenido Q", min_value=0.0, step=1.0, format="%.2f", value=m_isr_old, key=f"edit_v_misr_{kx}"))
+            edit_m_iva = float(er2.number_input("IVA retenido Q", min_value=0.0, step=1.0, format="%.2f", value=m_iva_old, key=f"edit_v_miva_{kx}"))
+            edit_cnum = er3.text_input("No. constancia", value=txt_seguro(row_e['_cnum']), key=f"edit_v_cnum_{kx}").strip()
+            edit_cfec = er4.text_input("Fecha constancia (AAAA-MM-DD)", value=txt_seguro(row_e['_cfec'])[:10], key=f"edit_v_cfec_{kx}").strip()
+            edit_comp = ""
+            if es_cred_old:
+                edit_comp = st.text_input("Comprobante / referencia de crédito", value=txt_seguro(row_e['_comp']), key=f"edit_v_comp_{kx}").strip()
 
-                er1, er2 = st.columns(2)
-                edit_tipo_isr = er1.selectbox("Retención ISR practicada por el cliente", tipos_isr_ed, index=idx_isr_ed, key=f"edit_v_tisr_{kx}")
-                edit_tipo_iva = er2.selectbox("Retención IVA practicada por el cliente", tipos_iva_ed, index=idx_iva_ed, key=f"edit_v_tiva_{kx}")
+            if abs(edit_tot - tot_old) < 0.005 and edit_es_peq == (iva_old == 0.0):
+                sub_mod, iva_mod = sub_old, iva_old
+            elif edit_es_peq:
+                sub_mod, iva_mod = edit_tot, 0.0
+            else:
+                sub_mod = round(edit_tot / 1.12, 2)
+                iva_mod = round(edit_tot - sub_mod, 2)
+            t_isr_mod = round(edit_m_isr / sub_mod, 4) if sub_mod > 0 else 0.0
+            t_iva_mod = round(edit_m_iva / iva_mod, 4) if iva_mod > 0 else 0.0
+            liq_mod = round(edit_tot - edit_m_isr - edit_m_iva, 2)
+            st.markdown(f"**Nuevo desglose:** Base: Q {sub_mod:,.2f} | IVA Débito: Q {iva_mod:,.2f} | Total: Q {edit_tot:,.2f} | Ret. ISR: Q {edit_m_isr:,.2f} | Ret. IVA: Q {edit_m_iva:,.2f} | **Líquido: Q {liq_mod:,.2f}**")
 
-                tot_mod = float(edit_tot)
-                if edit_es_peq:
-                    sub_mod = tot_mod
-                    iva_mod = 0.0
+            if st.button("💾 Guardar Corrección de Factura de Venta", type="primary", key=f"ev_save_{kx}"):
+                if not edit_num.strip() or not edit_cli.strip() or not edit_nit.strip() or edit_tot <= 0:
+                    st.error("Completa los campos obligatorios.")
+                elif liq_mod < 0:
+                    st.error("Las retenciones no pueden superar el total de la factura.")
                 else:
-                    sub_mod = round(tot_mod / 1.12, 2)
-                    iva_mod = round(tot_mod - sub_mod, 2)
+                    conn = None
+                    try:
+                        conn = get_db_connection()
+                        c = conn.cursor()
+                        now_mod = datetime.now().isoformat()
+                        emp = str(selected_emp_id)
+                        num_new, cli_new = edit_num.strip(), edit_cli.strip()
 
-                t_isr_mod, m_isr_mod = (0.0, 0.0)
-                if edit_tipo_isr != "No Aplica" and sub_mod >= LIMITE_RETENCION_ISR:
-                    t_isr_mod, m_isr_mod = calc_isr(sub_mod, edit_tipo_isr)
-                t_iva_mod, m_iva_mod = calc_iva_retenido(iva_mod, edit_tipo_iva)
-                liq_mod = round(tot_mod - m_isr_mod - m_iva_mod, 2)
+                        # 1. Saldo y estado de cobro: se conserva lo ya cobrado
+                        estado_old = str(row_e['Estado'] or "")
+                        liq_old, saldo_old = num_seguro(row_e['Líquido (Q)']), num_seguro(row_e['_saldo'])
+                        if estado_old == "PENDIENTE":
+                            cobrado = max(round(liq_old - saldo_old, 2), 0.0)
+                            nuevo_saldo = round(max(liq_mod - cobrado, 0.0), 2)
+                            nuevo_estado = "PENDIENTE" if nuevo_saldo > 0 else "PAGADO"
+                        else:
+                            nuevo_saldo, nuevo_estado = saldo_old, estado_old
 
-                st.markdown(f"**Nuevo desglose:** Base: Q {sub_mod:,.2f} | IVA Débito: Q {iva_mod:,.2f} | Total: Q {tot_mod:,.2f} | Ret. ISR: Q {m_isr_mod:,.2f} | Ret. IVA: Q {m_iva_mod:,.2f} | **Líquido: Q {liq_mod:,.2f}**")
+                        # 2. Actualizar la factura
+                        sets = ["fecha = %s", "numero_factura = %s", "serie = %s", "tercero_nombre = %s", "tercero_nit = %s",
+                                "subtotal = %s", "iva = %s", "total = %s",
+                                "aplica_ret_isr = %s", "tasa_ret_isr = %s", "monto_ret_isr = %s",
+                                "aplica_ret_iva = %s", "tasa_ret_iva = %s", "monto_ret_iva = %s",
+                                "total_a_pagar_cobrar = %s", "saldo_pendiente = %s", "estado_pago = %s",
+                                "cuenta_nomenclatura = %s", "cuenta_pago = %s"]
+                        vals = [str(edit_fecha), num_new, edit_serie.strip(), cli_new, edit_nit.strip().upper(),
+                                float(sub_mod), float(iva_mod), float(edit_tot),
+                                1 if edit_m_isr > 0 else 0, float(t_isr_mod), float(edit_m_isr),
+                                1 if edit_m_iva > 0 else 0, float(t_iva_mod), float(edit_m_iva),
+                                float(liq_mod), float(nuevo_saldo), nuevo_estado, edit_chaber, edit_cdebe]
+                        for col_x, val_x in (("firma_electronica", edit_firma.strip()), ("constancia_retencion", edit_cnum), ("constancia_fecha", edit_cfec),
+                                             ("constancia_monto", round(edit_m_isr + edit_m_iva, 2)),
+                                             ("comprobante_credito", edit_comp if es_cred_old else txt_seguro(row_e['_comp']))):
+                            if col_x in fc_v:
+                                sets.append(f"{col_x} = %s")
+                                vals.append(val_x)
+                        c.execute(f"UPDATE facturas SET {', '.join(sets)} WHERE id = %s AND empresa_id = %s", tuple(vals + [fac_edit_id, emp]))
 
-                if st.form_submit_button("💾 Guardar Corrección de Factura de Venta", type="primary"):
-                    if not edit_num.strip() or not edit_cli.strip() or not edit_nit.strip() or tot_mod <= 0:
-                        st.error("Completa los campos obligatorios.")
-                    else:
-                        conn = None
+                        # 3. Reemplazar SOLO el asiento de esta venta (se conservan cobros y costo de ventas)
+                        p_old, borradas = borrar_partida_venta(c, emp, num_old, cli_old)
+                        registrar_partida_venta(c, emp, edit_fecha, edit_cdebe, edit_chaber, sub_mod, iva_mod, edit_m_isr, edit_m_iva, liq_mod,
+                                                num_new, cli_new, now_mod, const_num=edit_cnum, const_fecha=edit_cfec, partida_no=p_old)
+
+                        # 4. Si cambió el número o el cliente, actualizar cobros, costo de ventas y bitácora del Kárdex
+                        if num_new != num_old or cli_new != cli_old:
+                            for g_old, g_new in ((f"Cobro Factura {num_old} de {cli_old}", f"Cobro Factura {num_new} de {cli_new}"),
+                                                 (glosa_costo_venta(num_old, cli_old), glosa_costo_venta(num_new, cli_new))):
+                                c.execute("UPDATE libro_diario SET referencia_id = %s, concepto = %s WHERE empresa_id = %s AND referencia_id = %s AND concepto = %s",
+                                          (num_new, g_new, emp, num_old, g_old))
+                            if st.session_state.get("schema_kardex"):
+                                c.execute("UPDATE kardex_mov SET referencia = %s WHERE factura_id = %s AND empresa_id = %s", (num_new, fac_edit_id, emp))
+                        conn.commit()
+                        conn.close()
+                        if borradas == 0:
+                            st.session_state["v_flash_warn"] = "No se encontró el asiento anterior de esta factura (posiblemente creada con una versión previa); se generó una partida nueva. Revisa el Libro Diario por si quedó duplicada."
+                        st.session_state["v_flash_ok"] = "✅ Factura de venta y asiento contable actualizados con éxito."
+                        st.rerun()
+                    except Exception as err:
                         try:
-                            conn = get_db_connection()
-                            c = conn.cursor()
-                            now_mod = datetime.now().isoformat()
-
-                            # 1. Saldo y estado de cobro: se conserva lo ya cobrado
-                            estado_old = str(row_e['Estado'] or "")
-                            liq_old = num_seguro(row_e['Líquido (Q)'])
-                            saldo_old = num_seguro(row_e['_saldo'])
-                            if estado_old == "PENDIENTE":
-                                cobrado = max(round(liq_old - saldo_old, 2), 0.0)
-                                nuevo_saldo = round(max(liq_mod - cobrado, 0.0), 2)
-                                nuevo_estado = "PENDIENTE" if nuevo_saldo > 0 else "PAGADO"
-                            else:
-                                nuevo_saldo, nuevo_estado = saldo_old, estado_old
-
-                            # 2. Actualizar la factura (incluye retenciones y líquido)
-                            c.execute("""
-                                UPDATE facturas
-                                SET fecha = %s, numero_factura = %s, serie = %s,
-                                    tercero_nombre = %s, tercero_nit = %s,
-                                    subtotal = %s, iva = %s, total = %s,
-                                    aplica_ret_isr = %s, tasa_ret_isr = %s, monto_ret_isr = %s,
-                                    aplica_ret_iva = %s, tasa_ret_iva = %s, monto_ret_iva = %s,
-                                    total_a_pagar_cobrar = %s, saldo_pendiente = %s, estado_pago = %s,
-                                    cuenta_nomenclatura = %s, cuenta_pago = %s
-                                WHERE id = %s AND empresa_id = %s
-                            """, (
-                                str(edit_fecha), edit_num.strip(), edit_serie.strip(),
-                                edit_cli.strip(), edit_nit.strip().upper(),
-                                float(sub_mod), float(iva_mod), float(tot_mod),
-                                1 if m_isr_mod > 0 else 0, float(t_isr_mod), float(m_isr_mod),
-                                1 if m_iva_mod > 0 else 0, float(t_iva_mod), float(m_iva_mod),
-                                float(liq_mod), float(nuevo_saldo), nuevo_estado,
-                                edit_chaber, edit_cdebe, fac_edit_id, str(selected_emp_id)
-                            ))
-
-                            # 3. Reemplazar SOLO el asiento de esta factura (se conservan los cobros ya registrados)
-                            antiguo_num = str(row_e['No. DTE'])
-                            glosa_vieja = f"Factura Venta {antiguo_num} a {row_e['Cliente']}"
-                            c.execute("SELECT MIN(partida_no) FROM libro_diario WHERE empresa_id = %s AND referencia_id = %s AND concepto = %s",
-                                      (str(selected_emp_id), antiguo_num, glosa_vieja))
-                            p_old = c.fetchone()[0]
-                            c.execute("DELETE FROM libro_diario WHERE empresa_id = %s AND referencia_id = %s AND concepto = %s",
-                                      (str(selected_emp_id), antiguo_num, glosa_vieja))
-                            borradas = c.rowcount
-                            if p_old is None:
-                                c.execute("SELECT COALESCE(MAX(partida_no), 0) + 1 FROM libro_diario WHERE empresa_id = %s", (str(selected_emp_id),))
-                                p_no_corregida = int(c.fetchone()[0])
-                            else:
-                                p_no_corregida = int(p_old)
-                            glosa_mod = f"Factura Venta {edit_num.strip()} a {edit_cli.strip()}"
-
-                            cod_ed, nom_ed = edit_cdebe.split(" - ", 1) if " - " in edit_cdebe else (edit_cdebe, edit_cdebe)
-                            cod_eh, nom_eh = edit_chaber.split(" - ", 1) if " - " in edit_chaber else (edit_chaber, edit_chaber)
-
-                            q_ins_corregido = """
-                                INSERT INTO libro_diario (empresa_id, partida_no, fecha, codigo_cuenta, nombre_cuenta, debe, haber, concepto, referencia_id, created_at)
-                                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-                            """
-                            ref_mod = edit_num.strip()
-                            f_mod = str(edit_fecha)
-                            # Debe: cobro (líquido) + retenciones soportadas
-                            c.execute(q_ins_corregido, (str(selected_emp_id), p_no_corregida, f_mod, str(cod_ed), str(nom_ed), float(liq_mod), 0.0, glosa_mod, ref_mod, now_mod))
-                            if m_isr_mod > 0:
-                                c.execute(q_ins_corregido, (str(selected_emp_id), p_no_corregida, f_mod, '1.1.03.02', 'ISR Retenido por Acreditar', float(m_isr_mod), 0.0, glosa_mod, ref_mod, now_mod))
-                            if m_iva_mod > 0:
-                                c.execute(q_ins_corregido, (str(selected_emp_id), p_no_corregida, f_mod, '1.1.03.03', 'Constancias Retención IVA', float(m_iva_mod), 0.0, glosa_mod, ref_mod, now_mod))
-                            # Haber: ingreso + IVA débito
-                            c.execute(q_ins_corregido, (str(selected_emp_id), p_no_corregida, f_mod, str(cod_eh), str(nom_eh), 0.0, float(sub_mod), glosa_mod, ref_mod, now_mod))
-                            if iva_mod > 0:
-                                c.execute(q_ins_corregido, (str(selected_emp_id), p_no_corregida, f_mod, '2.1.02.01', 'IVA por Pagar (Débito Fiscal)', 0.0, float(iva_mod), glosa_mod, ref_mod, now_mod))
-
-                            conn.commit()
-                            conn.close()
-                            if borradas == 0:
-                                st.session_state["v_flash_warn"] = "No se encontró el asiento anterior de esta factura (posiblemente creada con una versión previa); se generó una partida nueva. Revisa el Libro Diario por si quedó duplicada."
-                            st.session_state["v_flash_ok"] = "✅ Factura de venta y asiento contable actualizados con éxito."
-                            st.rerun()
-                        except Exception as err:
-                            try:
-                                if conn:
-                                    conn.rollback(); conn.close()
-                            except Exception:
-                                pass
-                            st.error(f"Error al guardar corrección (no se modificó nada): {err}")
-
-            if st.session_state.get("v_flash_ok"):
-                st.success(st.session_state.pop("v_flash_ok"))
-            if st.session_state.get("v_flash_warn"):
-                st.warning(st.session_state.pop("v_flash_warn"))
+                            if conn:
+                                conn.rollback()
+                                conn.close()
+                        except Exception:
+                            pass
+                        st.error(f"Error al guardar corrección (no se modificó nada): {err}")
 
             if is_admin:
                 st.markdown("---")
                 with st.expander("🗑️ Eliminar Factura (Solo Administrador)"):
-                    st.caption("Elimina la factura, su partida y los cobros registrados en el Libro Diario.")
+                    st.caption("Elimina la factura, su partida, los cobros y el costo de ventas del Libro Diario, y devuelve al Kárdex los artículos descargados.")
                     fac_eliminar = st.selectbox("Selecciona factura a eliminar:", df_ventas['id'].tolist(),
                                                 format_func=lambda x: f"DTE: {df_ventas[df_ventas['id']==x]['No. DTE'].values[0]} - {df_ventas[df_ventas['id']==x]['Cliente'].values[0]}",
                                                 key="sel_fac_v_del")
                     if st.button("Confirmar Eliminación Definitiva Venta", type="secondary"):
-                        conn = get_db_connection()
-                        c = conn.cursor()
-                        c.execute("SELECT numero_factura, tercero_nombre FROM facturas WHERE id = %s AND empresa_id = %s", (fac_eliminar, str(selected_emp_id)))
-                        row_del = c.fetchone()
-                        if row_del:
-                            glosa_v = f"Factura Venta {row_del[0]} a {row_del[1]}"
-                            glosa_cb = f"Cobro Factura {row_del[0]} de {row_del[1]}"
-                            c.execute("DELETE FROM libro_diario WHERE empresa_id = %s AND referencia_id = %s AND concepto IN (%s, %s)",
-                                      (str(selected_emp_id), str(row_del[0]), glosa_v, glosa_cb))
-                        c.execute("DELETE FROM facturas WHERE id = %s AND empresa_id = %s", (fac_eliminar, str(selected_emp_id)))
-                        conn.commit()
-                        conn.close()
-                        st.success("Factura y asientos eliminados exitosamente.")
-                        st.rerun()
+                        conn = None
+                        try:
+                            conn = get_db_connection()
+                            c = conn.cursor()
+                            emp = str(selected_emp_id)
+                            c.execute("SELECT numero_factura, tercero_nombre FROM facturas WHERE id = %s AND empresa_id = %s", (fac_eliminar, emp))
+                            row_del = c.fetchone()
+                            if row_del:
+                                num_d, cli_d = str(row_del[0]).strip(), str(row_del[1]).strip()
+                                borrar_partida_venta(c, emp, num_d, cli_d)
+                                c.execute("DELETE FROM libro_diario WHERE empresa_id = %s AND referencia_id = %s AND concepto IN (%s, %s)",
+                                          (emp, num_d, glosa_costo_venta(num_d, cli_d), f"Cobro Factura {num_d} de {cli_d}"))
+                                if st.session_state.get("schema_items"):
+                                    c.execute("SELECT producto_id, cantidad, costo_total FROM factura_items WHERE factura_id = %s AND empresa_id = %s", (fac_eliminar, emp))
+                                    for pid_i, cant_i, costo_i in c.fetchall():
+                                        aplicar_linea_kardex(c, pid_i, cant_i, costo_i,
+                                                             mov=mk_mov(emp, hoy_gt(), fac_eliminar, num_d, "Anulación de venta"), tipo="ANULA SALIDA")
+                                    c.execute("DELETE FROM factura_items WHERE factura_id = %s AND empresa_id = %s", (fac_eliminar, emp))
+                            c.execute("DELETE FROM facturas WHERE id = %s AND empresa_id = %s", (fac_eliminar, emp))
+                            conn.commit()
+                            conn.close()
+                            st.success("Factura y asientos eliminados exitosamente.")
+                            st.rerun()
+                        except Exception as err:
+                            try:
+                                if conn:
+                                    conn.rollback()
+                                    conn.close()
+                            except Exception:
+                                pass
+                            st.error(f"No se pudo eliminar (no se modificó nada): {err}")
         else:
             st.info("No hay facturas de ventas registradas en esta empresa.")
 
@@ -2457,9 +2826,10 @@ elif selected_menu == "💰 Cuentas por Cobrar (Clientes)":
     if not selected_emp_id: st.stop()
     st.title(f"💰 Cuentas por Cobrar — {selected_empresa_info[1]}")
     conn = get_db_connection()
-    df_cxc = pd.read_sql_query("""
+    col_comp_sql = ', COALESCE(comprobante_credito, \'\') AS "Comprobante Crédito"' if "comprobante_credito" in st.session_state.get("fact_cols", set()) else ""
+    df_cxc = pd.read_sql_query(f"""
         SELECT id, fecha AS "Fecha", serie AS "Serie", numero_factura AS "No. DTE",
-               tercero_nombre AS "Cliente", total AS "Total (Q)", saldo_pendiente AS "Saldo Pendiente (Q)"
+               tercero_nombre AS "Cliente", total AS "Total (Q)", saldo_pendiente AS "Saldo Pendiente (Q)"{col_comp_sql}
         FROM facturas WHERE empresa_id = %s AND tipo = 'VENTA' AND estado_pago = 'PENDIENTE'
         ORDER BY fecha ASC
     """, conn, params=(str(selected_emp_id),))
@@ -2542,7 +2912,8 @@ elif selected_menu == "📦 Control de Inventarios (Kárdex)":
         st.info("No hay productos registrados en el catálogo.")
 
     # Pestañas o secciones para Crear y Modificar
-    t_crear_p, t_editar_p = st.tabs(["➕ Crear Nuevo Producto", "✏️ Modificar / Editar Producto"])
+    t_crear_p, t_editar_p, t_bit, t_fac = st.tabs(["➕ Crear Nuevo Producto", "✏️ Modificar / Editar Producto",
+                                                   "📜 Bitácora por Producto", "🧾 Facturas e Inventario"])
 
     with t_crear_p:
         prox_cod = "1"
@@ -2600,6 +2971,9 @@ elif selected_menu == "📦 Control de Inventarios (Kárdex)":
 
                         q_insert_prod = f"INSERT INTO productos ({', '.join(campos)}) VALUES ({', '.join(placeholders)})"
                         c.execute(q_insert_prod, tuple(valores))
+                        if float(pexi) > 0 and 'id' in nombres_cols:
+                            registrar_mov_kardex(c, mk_mov(selected_emp_id, hoy_gt(), None, "", "Existencia inicial al crear el producto"),
+                                                 valores[0], "SALDO INICIAL", float(pexi), float(pexi) * float(pcost), float(pexi), float(pcost))
                         conn.commit()
                         conn.close()
                         st.success(f"✅ Producto '{pdesc.strip()}' guardado exitosamente con código {pcod.strip()}.")
@@ -2640,6 +3014,11 @@ elif selected_menu == "📦 Control de Inventarios (Kárdex)":
                                 SET codigo = %s, descripcion = %s, existencia = %s, costo_promedio = %s, precio_venta = %s
                                 WHERE id = %s
                             """, (edit_pcod.strip(), edit_pdesc.strip(), float(edit_pexi), float(edit_pcost), float(edit_pprec), prod_id_edit))
+                            dif_ex = float(edit_pexi) - num_seguro(row_prod.get('existencia', 0))
+                            if abs(dif_ex) > 0.0001:
+                                registrar_mov_kardex(c, mk_mov(selected_emp_id, hoy_gt(), None, "", "Ajuste manual de existencias desde el módulo Kárdex"),
+                                                     prod_id_edit, "AJUSTE MANUAL (+)" if dif_ex > 0 else "AJUSTE MANUAL (-)",
+                                                     abs(dif_ex), abs(dif_ex) * float(edit_pcost), float(edit_pexi), float(edit_pcost))
                             conn.commit()
                             conn.close()
                             st.success(f"✅ Producto '{edit_pdesc.strip()}' actualizado exitosamente.")
@@ -2664,6 +3043,132 @@ elif selected_menu == "📦 Control de Inventarios (Kárdex)":
                             st.error(f"Error al eliminar: {err}")
         else:
             st.info("No hay productos disponibles para editar.")
+
+    # ------------------------------------------------------------------ BITÁCORA POR PRODUCTO
+    with t_bit:
+        if not st.session_state.get("schema_kardex"):
+            st.warning("Falta la tabla de bitácora `kardex_mov`. Recarga la página para que se cree.")
+        elif df_prod.empty:
+            st.info("No hay productos en el catálogo.")
+        else:
+            SENT_TODOS = "— Todos los productos —"
+            dict_cod = {SENT_TODOS: None}
+            for _, r_p in df_prod.iterrows():
+                dict_cod[f"{r_p['codigo']} — {r_p['descripcion']}"] = r_p['id']
+            sel_cod = st.selectbox("Código de producto:", list(dict_cod.keys()), key="kb_cod")
+            b1, b2 = st.columns(2)
+            f_desde = b1.date_input("Desde", value=date(hoy_gt().year, 1, 1), key="kb_desde")
+            f_hasta = b2.date_input("Hasta", value=hoy_gt(), key="kb_hasta")
+            pid_sel = dict_cod[sel_cod]
+
+            q_mov = """
+                SELECT m.fecha AS "Fecha", m.tipo AS "Movimiento", p.codigo AS "Código", p.descripcion AS "Producto",
+                       m.referencia AS "Documento", m.descripcion AS "Detalle", m.cantidad AS "Cantidad",
+                       m.costo_unitario AS "Costo unitario (Q)", m.costo_total AS "Costo total (Q)",
+                       m.existencia_saldo AS "Existencia", m.costo_promedio_saldo AS "Costo promedio (Q)",
+                       m.usuario AS "Usuario", m.factura_id AS _fid
+                FROM kardex_mov m LEFT JOIN productos p ON CAST(p.id AS TEXT) = m.producto_id
+                WHERE m.empresa_id = %s AND m.fecha >= %s AND m.fecha <= %s"""
+            params_mov = [str(selected_emp_id), str(f_desde), str(f_hasta)]
+            if pid_sel is not None:
+                q_mov += " AND m.producto_id = %s"
+                params_mov.append(str(pid_sel))
+            q_mov += " ORDER BY m.fecha, m.created_at"
+            conn = get_db_connection()
+            df_mov = pd.read_sql_query(q_mov, conn, params=tuple(params_mov))
+            conn.close()
+
+            if pid_sel is not None:
+                fila_p = df_prod[df_prod['id'] == pid_sel].iloc[0]
+                ex_a, co_a = num_seguro(fila_p.get('existencia')), num_seguro(fila_p.get('costo_promedio'))
+                k1, k2, k3 = st.columns(3)
+                k1.metric("Existencia actual", f"{ex_a:,.2f}")
+                k2.metric("Costo promedio actual", f"Q {co_a:,.2f}")
+                k3.metric("Valor del inventario", f"Q {ex_a * co_a:,.2f}")
+
+            if df_mov.empty:
+                st.info("No hay movimientos en la bitácora para este filtro. Los movimientos se registran desde esta versión (compras, ventas, ajustes y altas de producto).")
+            else:
+                df_vista_mov = df_mov.drop(columns=["_fid"]).reset_index(drop=True)
+                if pid_sel is not None:
+                    df_vista_mov = df_vista_mov.drop(columns=["Código", "Producto"])
+                fid_click = None
+                try:
+                    evento = st.dataframe(df_vista_mov, use_container_width=True, on_select="rerun", selection_mode="single-row", key="kb_tabla")
+                    filas_sel = list(evento.selection.rows) if evento is not None and getattr(evento, "selection", None) else []
+                    if filas_sel:
+                        fid_click = df_mov.iloc[filas_sel[0]]["_fid"]
+                except TypeError:
+                    st.dataframe(df_vista_mov, use_container_width=True)
+                st.caption("Haz clic en una fila para ver su factura, o elígela en la lista de abajo.")
+
+                buff_k = io.BytesIO()
+                df_vista_mov.to_excel(buff_k, index=False, engine='openpyxl')
+                st.download_button("📥 Descargar bitácora en Excel (.xlsx)", buff_k.getvalue(), "Bitacora_Kardex.xlsx", key="kb_xls")
+
+                fact_en_mov = df_mov.dropna(subset=["_fid"]).drop_duplicates(subset=["_fid"])
+                etq_fact = {r_m["_fid"]: f"{r_m['Documento']} · {r_m['Movimiento']} · {r_m['Fecha']}" for _, r_m in fact_en_mov.iterrows()}
+                opciones_fact = ["—"] + list(etq_fact.keys())
+                sel_fact_box = st.selectbox("Factura de la bitácora:", opciones_fact, format_func=lambda x: "— Selecciona una factura —" if x == "—" else etq_fact.get(x, x), key="kb_fact_sel")
+                fid_final = fid_click if (fid_click is not None and str(fid_click) != "nan") else (sel_fact_box if sel_fact_box != "—" else None)
+                if fid_final:
+                    st.markdown("---")
+                    panel_detalle_factura(str(fid_final), "kb", selected_emp_id)
+
+    # ------------------------------------------------------------------ FACTURAS E INVENTARIO
+    with t_fac:
+        if not st.session_state.get("schema_items"):
+            st.warning("Falta la tabla `factura_items`. Recarga la página para que se cree.")
+        else:
+            g1, g2, g3 = st.columns(3)
+            fd_desde = g1.date_input("Desde", value=date(hoy_gt().year, 1, 1), key="kf_desde")
+            fd_hasta = g2.date_input("Hasta", value=hoy_gt(), key="kf_hasta")
+            fd_tipo = g3.selectbox("Tipo de factura:", ["Todas", "Compras", "Ventas"], key="kf_tipo")
+            solo_sin = st.checkbox("Mostrar solo facturas sin líneas en el Kárdex", value=True, key="kf_solo_sin")
+
+            q_fac = """
+                SELECT f.id, f.fecha AS "Fecha", f.tipo AS "Tipo", f.numero_factura AS "Documento", f.tercero_nombre AS "Tercero",
+                       f.total AS "Total (Q)", f.cuenta_nomenclatura AS "Cuenta", COALESCE(n.cnt, 0) AS "Líneas Kárdex"
+                FROM facturas f
+                LEFT JOIN (SELECT factura_id, COUNT(*) AS cnt FROM factura_items WHERE empresa_id = %s GROUP BY factura_id) n ON n.factura_id = f.id
+                WHERE f.empresa_id = %s AND f.fecha >= %s AND f.fecha <= %s"""
+            params_fac = [str(selected_emp_id), str(selected_emp_id), str(fd_desde), str(fd_hasta)]
+            if fd_tipo != "Todas":
+                q_fac += " AND f.tipo = %s"
+                params_fac.append("COMPRA" if fd_tipo == "Compras" else "VENTA")
+            q_fac += " ORDER BY f.fecha DESC"
+            conn = get_db_connection()
+            df_fac = pd.read_sql_query(q_fac, conn, params=tuple(params_fac))
+            conn.close()
+            df_fac["Líneas Kárdex"] = pd.to_numeric(df_fac["Líneas Kárdex"], errors="coerce").fillna(0).astype(int)
+            df_fac["Toca inventario"] = df_fac.apply(
+                lambda r_f: ("Sí" if str(r_f["Cuenta"] or "").startswith("1.1.04") else "No") if r_f["Tipo"] == "COMPRA" else "—", axis=1)
+            if solo_sin:
+                df_fac = df_fac[df_fac["Líneas Kárdex"] == 0]
+            df_fac = df_fac.reset_index(drop=True)
+
+            if df_fac.empty:
+                st.success("No hay facturas que cumplan el filtro.")
+            else:
+                df_fac_vista = df_fac.drop(columns=["id"])
+                fid_click_f = None
+                try:
+                    evento_f = st.dataframe(df_fac_vista, use_container_width=True, on_select="rerun", selection_mode="single-row", key="kf_tabla")
+                    filas_f = list(evento_f.selection.rows) if evento_f is not None and getattr(evento_f, "selection", None) else []
+                    if filas_f:
+                        fid_click_f = df_fac.iloc[filas_f[0]]["id"]
+                except TypeError:
+                    st.dataframe(df_fac_vista, use_container_width=True)
+                st.caption("Haz clic en una fila para ver su detalle, o elige la factura en la lista de abajo.")
+                sel_fac_box = st.selectbox("Factura:", ["—"] + df_fac["id"].tolist(),
+                                           format_func=lambda x: "— Selecciona una factura —" if x == "—" else
+                                           f"{df_fac[df_fac['id']==x]['Fecha'].values[0]} · {df_fac[df_fac['id']==x]['Tipo'].values[0]} · {df_fac[df_fac['id']==x]['Documento'].values[0]} · {df_fac[df_fac['id']==x]['Tercero'].values[0]}",
+                                           key="kf_fact_sel")
+                fid_final_f = fid_click_f if fid_click_f is not None else (sel_fac_box if sel_fac_box != "—" else None)
+                if fid_final_f:
+                    st.markdown("---")
+                    panel_detalle_factura(str(fid_final_f), "kf", selected_emp_id)
+
 
 # ==========================================
 # 9. LIBRO DE COMPRAS (SAT)
@@ -2737,9 +3242,11 @@ elif selected_menu == "📑 Libro de Retenciones":
     if not selected_emp_id: st.stop()
     st.title(f"📑 Libro de Retenciones Fiscales (SAT) — {selected_empresa_info[1]}")
     conn = get_db_connection()
-    df_ret = pd.read_sql_query("""
+    col_const_sql = (', COALESCE(constancia_retencion, \'\') AS "No. Constancia", COALESCE(constancia_fecha, \'\') AS "Fecha Constancia"'
+                     if "constancia_retencion" in st.session_state.get("fact_cols", set()) and "constancia_fecha" in st.session_state.get("fact_cols", set()) else "")
+    df_ret = pd.read_sql_query(f"""
         SELECT tipo AS "Operación", fecha AS "Fecha", numero_factura AS "Documento",
-               tercero_nombre AS "Tercero", subtotal AS "Base (Q)", monto_ret_isr AS "Retención ISR (Q)", monto_ret_iva AS "Retención IVA (Q)"
+               tercero_nombre AS "Tercero", subtotal AS "Base (Q)", monto_ret_isr AS "Retención ISR (Q)", monto_ret_iva AS "Retención IVA (Q)"{col_const_sql}
         FROM facturas WHERE empresa_id = %s AND (monto_ret_isr > 0 OR monto_ret_iva > 0)
         ORDER BY fecha DESC
     """, conn, params=(str(selected_emp_id),))
