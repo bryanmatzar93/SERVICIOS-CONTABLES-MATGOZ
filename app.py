@@ -56,7 +56,11 @@ def get_engine():
         st.error("No se encontró la variable DATABASE_URL en los Secrets de Streamlit.")
         st.stop()
     if db_url.startswith("postgres://"):
-        db_url = db_url.replace("postgres://", "postgresql://", 1)
+        db_url = db_url.replace("postgres://", "postgresql+psycopg2://", 1)
+    elif db_url.startswith("postgresql+psycopg://"):
+        db_url = db_url.replace("postgresql+psycopg://", "postgresql+psycopg2://", 1)
+    elif db_url.startswith("postgresql://"):
+        db_url = db_url.replace("postgresql://", "postgresql+psycopg2://", 1)
     return create_engine(
         db_url,
         pool_size=3,
@@ -64,7 +68,6 @@ def get_engine():
         pool_pre_ping=True,
         pool_recycle=300
     )
-
 def get_db_connection():
     return get_engine().raw_connection()
 
