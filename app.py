@@ -20,7 +20,8 @@ except ImportError:
 
 from reportlab.lib.pagesizes import letter, landscape
 from reportlab.lib import colors
-from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle
+from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle, PageBreak, KeepTogether
+from reportlab.pdfbase.pdfmetrics import stringWidth
 from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
 
 # ==========================================
@@ -86,44 +87,174 @@ def hoy_gt():
     """Fecha actual en Guatemala (UTC-6, sin horario de verano). Evita que el servidor en UTC adelante el día."""
     return datetime.now(timezone(timedelta(hours=-6))).date()
 
+# Estructura contable formal (ordenada por código):
+# 1 Activo (1.1 Corriente, 1.2 No Corriente) · 2 Pasivo (2.1 Corriente, 2.2 No Corriente) · 3 Patrimonio / Capital
+# 4 Ingresos · 5 Costos (5.1 Costo de Ventas) · 6 Gastos (6.1 Gastos de Operación)
+NOMENCLATURA_BASE = [
+    ("1.1.01.01", "Caja General (Efectivo)", "Activo"),
+    ("1.1.01.02", "Bancos", "Activo"),
+    ("1.1.01.03", "Tarjetas de Crédito / Débito por Cobrar", "Activo"),
+    ("1.1.02.01", "Clientes / Cuentas por Cobrar", "Activo"),
+    ("1.1.03.01", "IVA por Cobrar (Crédito Fiscal)", "Activo"),
+    ("1.1.03.02", "ISR Retenido por Acreditar", "Activo"),
+    ("1.1.03.03", "Constancias de Retención IVA Recibidas", "Activo"),
+    ("1.1.04.01", "Inventario de Mercaderías", "Activo"),
+    ("1.2.01.01", "Mobiliario y Equipo", "Activo"),
+    ("1.2.01.02", "Vehículos", "Activo"),
+    ("2.1.01.01", "Proveedores / Cuentas por Pagar", "Pasivo"),
+    ("2.1.01.02", "Tarjetas de Crédito Corporativas por Pagar", "Pasivo"),
+    ("2.1.02.01", "IVA por Pagar (Débito Fiscal)", "Pasivo"),
+    ("2.1.03.01", "Retenciones ISR por Pagar", "Pasivo"),
+    ("2.1.03.02", "Retenciones IVA por Pagar", "Pasivo"),
+    ("2.1.03.99", "Provisión ISR por Pagar", "Pasivo"),
+    ("2.2.01.01", "Préstamos Bancarios a Largo Plazo", "Pasivo"),
+    ("3.1.01.01", "Capital Social / Individual", "Capital"),
+    ("4.1.01.01", "Ventas de Mercaderías", "Ingreso"),
+    ("4.1.01.02", "Servicios Contables y Profesionales", "Ingreso"),
+    ("4.1.01.03", "Servicios de Transporte y Fletes", "Ingreso"),
+    ("4.2.01.01", "Otros Ingresos", "Ingreso"),
+    ("5.1.01.01", "Costo de Ventas", "Costo"),
+    ("6.1.01.01", "Sueldos y Prestaciones", "Gasto"),
+    ("6.1.01.02", "Honorarios Profesionales", "Gasto"),
+    ("6.1.01.03", "Alquileres", "Gasto"),
+    ("6.1.01.04", "Combustibles", "Gasto"),
+    ("6.1.01.05", "Compras Directas a Gasto", "Gasto"),
+    ("6.1.01.99", "Gastos Generales", "Gasto"),
+    ("6.2.01.01", "Intereses y Gastos Financieros", "Gasto"),
+    ("6.2.01.02", "Otros Gastos", "Gasto"),
+]
+TIPO_POR_GRUPO = {"1": "Activo", "2": "Pasivo", "3": "Capital", "4": "Ingreso", "5": "Costo", "6": "Gasto"}
+GRUPOS_CUENTA = {"1": "1. Activo", "2": "2. Pasivo", "3": "3. Patrimonio / Capital", "4": "4. Ingresos", "5": "5. Costos", "6": "6. Gastos"}
+SUBGRUPOS_CUENTA = {"1.1": "1.1 Activo Corriente", "1.2": "1.2 Activo No Corriente", "2.1": "2.1 Pasivo Corriente",
+                    "2.2": "2.2 Pasivo No Corriente", "3.1": "3.1 Capital", "3.2": "3.2 Resultados", "4.1": "4.1 Ingresos Operacionales",
+                    "4.2": "4.2 Otros Ingresos", "5.1": "5.1 Costo de Ventas", "6.1": "6.1 Gastos de Operación",
+                    "6.2": "6.2 Otros Gastos y Gastos Financieros"}
+
+def orden_codigo(codigo):
+    """Clave de orden natural por código contable (1.1.01.01 < 1.1.01.02 < 1.2... < 2...)."""
+    return tuple((0, int(p)) if p.isdigit() else (1, p) for p in str(codigo).split("."))
+
+def grupo_cuenta(codigo):
+    cod = str(codigo)
+    return GRUPOS_CUENTA.get(cod[:1], "Otros"), SUBGRUPOS_CUENTA.get(".".join(cod.split(".")[:2]), ".".join(cod.split(".")[:2]))
+
+def seccion_er(codigo, tipo):
+    """Sección del Estado de Resultados: ING ingresos operacionales, OIN otros ingresos (4.2), COS costo de ventas,
+    GAS gastos de operación u OGA otros gastos / gastos financieros (6.2)."""
+    cod = str(codigo)
+    if tipo == "Ingreso":
+        return "OIN" if cod.startswith("4.2") else "ING"
+    if tipo == "Costo" or cod.startswith("5.1.01"):
+        return "COS"
+    return "OGA" if cod.startswith("6.2") else "GAS"
+
 def sembrar_nomenclatura_inicial(empresa_id):
     conn = get_db_connection()
     c = conn.cursor()
     c.execute("SELECT COUNT(*) FROM nomenclatura WHERE empresa_id = %s", (str(empresa_id),))
     if c.fetchone()[0] == 0:
-        base = [
-            ("1.1.01.01", "Caja General (Efectivo)", "Activo"),
-            ("1.1.01.02", "Bancos", "Activo"),
-            ("1.1.01.03", "Tarjetas de Crédito / Débito por Cobrar", "Activo"),
-            ("1.1.02.01", "Clientes / Cuentas por Cobrar", "Activo"),
-            ("1.1.03.01", "IVA por Cobrar (Crédito Fiscal)", "Activo"),
-            ("1.1.03.02", "ISR Retenido por Acreditar", "Activo"),
-            ("1.1.03.03", "Constancias de Retención IVA Recibidas", "Activo"),
-            ("1.1.04.01", "Inventario de Mercaderías", "Activo"),
-            ("1.2.01.01", "Mobiliario y Equipo", "Activo"),
-            ("1.2.01.02", "Vehículos", "Activo"),
-            ("2.1.01.01", "Proveedores / Cuentas por Pagar", "Pasivo"),
-            ("2.1.01.02", "Tarjetas de Crédito Corporativas por Pagar", "Pasivo"),
-            ("2.1.02.01", "IVA por Pagar (Débito Fiscal)", "Pasivo"),
-            ("2.1.03.01", "Retenciones ISR por Pagar", "Pasivo"),
-            ("2.1.03.02", "Retenciones IVA por Pagar", "Pasivo"),
-            ("2.1.03.99", "Provisión ISR por Pagar", "Pasivo"),
-            ("3.1.01.01", "Capital Social / Individual", "Capital"),
-            ("4.1.01.01", "Ventas de Mercaderías", "Ingreso"),
-            ("4.1.01.02", "Servicios Contables y Profesionales", "Ingreso"),
-            ("4.1.01.03", "Servicios de Transporte y Fletes", "Ingreso"),
-            ("5.1.01.01", "Compras de Mercadería", "Gasto"),
-            ("5.1.02.01", "Sueldos y Prestaciones", "Gasto"),
-            ("5.1.02.02", "Honorarios Profesionales", "Gasto"),
-            ("5.1.02.03", "Alquileres", "Gasto"),
-            ("5.1.02.04", "Combustibles", "Gasto"),
-            ("5.1.02.99", "Gastos Generales", "Gasto")
-        ]
-        for cod, nom, t in base:
+        for cod, nom, t in NOMENCLATURA_BASE:
             c.execute("INSERT INTO nomenclatura (empresa_id, codigo, nombre, tipo) VALUES (%s, %s, %s, %s) ON CONFLICT DO NOTHING",
                       (str(empresa_id), cod, nom, t))
         conn.commit()
     conn.close()
+
+def completar_nomenclatura(empresa_id):
+    """Agrega solo las cuentas de la estructura formal que la empresa aún no tiene. Devuelve cuántas agregó."""
+    conn = get_db_connection()
+    try:
+        c = conn.cursor()
+        c.execute("SELECT codigo FROM nomenclatura WHERE empresa_id = %s", (str(empresa_id),))
+        existentes = {r[0] for r in c.fetchall()}
+        nuevas = [(cod, nom, t) for cod, nom, t in NOMENCLATURA_BASE if cod not in existentes]
+        for cod, nom, t in nuevas:
+            c.execute("INSERT INTO nomenclatura (empresa_id, codigo, nombre, tipo) VALUES (%s, %s, %s, %s)", (str(empresa_id), cod, nom, t))
+        conn.commit()
+        conn.close()
+        return len(nuevas)
+    except Exception:
+        try:
+            conn.rollback()
+            conn.close()
+        except Exception:
+            pass
+        raise
+
+def vista_previa_migracion(empresa_id):
+    """Cuenta lo que modificaría la migración a la estructura formal (sin cambiar nada)."""
+    emp = str(empresa_id)
+    conn = get_db_connection()
+    c = conn.cursor()
+    c.execute("SELECT codigo, nombre FROM nomenclatura WHERE empresa_id = %s AND codigo LIKE %s ORDER BY codigo", (emp, "5.1.02.%"))
+    cuentas = c.fetchall()
+    c.execute("SELECT COUNT(*) FROM libro_diario WHERE empresa_id = %s AND codigo_cuenta LIKE %s", (emp, "5.1.02.%"))
+    lineas = c.fetchone()[0]
+    c.execute("SELECT COUNT(*) FROM libro_diario WHERE empresa_id = %s AND codigo_cuenta = %s AND concepto LIKE %s", (emp, "5.1.01.01", "Factura Compra%"))
+    compras = c.fetchone()[0]
+    c.execute("SELECT codigo FROM nomenclatura WHERE empresa_id = %s", (emp,))
+    existentes = {r[0] for r in c.fetchall()}
+    conn.close()
+    faltan = [cod for cod, _, _ in NOMENCLATURA_BASE if cod not in existentes]
+    return {"cuentas_gasto": cuentas, "lineas_gasto": lineas, "lineas_compras_5101": compras, "faltantes": faltan}
+
+def migrar_nomenclatura(empresa_id, reclasificar_compras=True):
+    """Lleva la nomenclatura de la empresa a la estructura formal:
+    gastos 5.1.02.xx -> 6.1.01.xx, 5.1.01.01 -> Costo de Ventas (tipo Costo) y completa las cuentas faltantes.
+    Actualiza nomenclatura, libro_diario y facturas.cuenta_nomenclatura de esa empresa."""
+    emp = str(empresa_id)
+    res = {"renumeradas": [], "omitidas": [], "lineas_diario": 0, "facturas": 0, "compras_reclasificadas": 0, "cuentas_nuevas": 0}
+    conn = None
+    try:
+        conn = get_db_connection()
+        c = conn.cursor()
+        c.execute("SELECT codigo FROM nomenclatura WHERE empresa_id = %s", (emp,))
+        existentes = {r[0] for r in c.fetchall()}
+        # 1) Gastos antiguos 5.1.02.xx -> 6.1.01.xx
+        for cod in sorted(x for x in existentes if x.startswith("5.1.02.")):
+            nuevo = "6.1.01." + cod[len("5.1.02."):]
+            if nuevo in existentes:
+                res["omitidas"].append(f"{cod} (ya existe {nuevo})")
+                continue
+            c.execute("UPDATE nomenclatura SET codigo = %s WHERE empresa_id = %s AND codigo = %s", (nuevo, emp, cod))
+            c.execute("UPDATE libro_diario SET codigo_cuenta = %s WHERE empresa_id = %s AND codigo_cuenta = %s", (nuevo, emp, cod))
+            res["lineas_diario"] += max(c.rowcount, 0)
+            c.execute("UPDATE facturas SET cuenta_nomenclatura = REPLACE(cuenta_nomenclatura, %s, %s) WHERE empresa_id = %s AND cuenta_nomenclatura LIKE %s",
+                      (cod, nuevo, emp, cod + "%"))
+            res["facturas"] += max(c.rowcount, 0)
+            existentes.discard(cod)
+            existentes.add(nuevo)
+            res["renumeradas"].append(f"{cod} → {nuevo}")
+        # 2) 5.1.01.01 pasa a ser exclusivamente Costo de Ventas
+        if "5.1.01.01" in existentes:
+            if reclasificar_compras:
+                if "6.1.01.05" not in existentes:
+                    c.execute("INSERT INTO nomenclatura (empresa_id, codigo, nombre, tipo) VALUES (%s, %s, %s, %s)", (emp, "6.1.01.05", "Compras Directas a Gasto", "Gasto"))
+                    existentes.add("6.1.01.05")
+                    res["cuentas_nuevas"] += 1
+                c.execute("UPDATE libro_diario SET codigo_cuenta = %s, nombre_cuenta = %s WHERE empresa_id = %s AND codigo_cuenta = %s AND concepto LIKE %s",
+                          ("6.1.01.05", "Compras Directas a Gasto", emp, "5.1.01.01", "Factura Compra%"))
+                res["compras_reclasificadas"] = max(c.rowcount, 0)
+                c.execute("UPDATE facturas SET cuenta_nomenclatura = %s WHERE empresa_id = %s AND tipo = %s AND cuenta_nomenclatura LIKE %s",
+                          ("6.1.01.05 - Compras Directas a Gasto", emp, "COMPRA", "5.1.01.01%"))
+            c.execute("UPDATE nomenclatura SET nombre = %s, tipo = %s WHERE empresa_id = %s AND codigo = %s", ("Costo de Ventas", "Costo", emp, "5.1.01.01"))
+            c.execute("UPDATE libro_diario SET nombre_cuenta = %s WHERE empresa_id = %s AND codigo_cuenta = %s", ("Costo de Ventas", emp, "5.1.01.01"))
+        # 3) Completar las cuentas faltantes de la estructura formal
+        for cod, nom, t in NOMENCLATURA_BASE:
+            if cod not in existentes:
+                c.execute("INSERT INTO nomenclatura (empresa_id, codigo, nombre, tipo) VALUES (%s, %s, %s, %s)", (emp, cod, nom, t))
+                existentes.add(cod)
+                res["cuentas_nuevas"] += 1
+        conn.commit()
+        conn.close()
+        return res
+    except Exception:
+        try:
+            if conn:
+                conn.rollback()
+                conn.close()
+        except Exception:
+            pass
+        raise
 
 def calcular_impuesto_renta(regimen_empresa, total_ingresos, utilidad_antes_impuestos):
     impuesto = 0.0
@@ -255,6 +386,9 @@ def _limpiar_nombre(val):
     val = val.strip(" :-\t")
     if not val or re.fullmatch(r"[\d\-\sKk/]+", val):
         return ""
+    # una firma electrónica, un UUID o una cadena hex/base64 larga NO es un nombre
+    if " " not in val and len(val) >= 28 and re.fullmatch(r"[A-Za-z0-9+/=_\-]+", val):
+        return ""
     return val
 
 def _extraer_total(texto):
@@ -292,27 +426,43 @@ def _extraer_firma(texto):
     firma = "".join(partes)
     return firma[:600] if len(firma) >= 20 else ""
 
+def _numero_dte(texto, serie_val=""):
+    """Número de DTE (ej. 2085965517). Nunca devuelve el número de autorización (UUID) ni la firma."""
+    for patron in (r"N[uú]mero\s+(?:de\s+)?DTE[\s:\.\-#]*([0-9]{5,})",
+                   r"N[uú]mero\s+de\s+Factura[\s:\.\-#]*([0-9]{5,})",
+                   r"\bDTE\b[\s:\.\-#]*(?:No\.?|N[°º]|N[uú]mero)?[\s:\.\-#]*([0-9]{7,})"):
+        m = re.search(patron, texto, re.I)
+        if m:
+            return m.group(1)
+    if serie_val:
+        i = texto.find(serie_val)
+        if i >= 0:
+            cerca = texto[max(0, i - 120): i + len(serie_val) + 160]
+            m = re.search(r"(?<![0-9A-Za-z\-])([0-9]{9,12})(?![0-9A-Za-z\-])", cerca)
+            if m:
+                return m.group(1)
+    return ""
+
 def _parse_texto_dte(texto):
-    datos = {"numero_dte": "", "numero_dte_corto": "", "serie": "", "fecha": None,
+    datos = {"numero_dte": "", "numero_dte_corto": "", "numero_autorizacion": "", "serie": "", "fecha": None,
              "emisor_nombre": "", "emisor_nit": "", "receptor_nombre": "", "receptor_nit": "",
-             "total": 0.0, "iva_doc": None, "es_pequeno": False, "origen": "pdf"}
+             "total": 0.0, "iva_doc": None, "es_pequeno": False, "origen": "pdf", "firma_electronica": ""}
 
     if re.search(r"Peque[ñn]o\s+Contribuyente|no\s+genera\s+derecho\s+a\s+cr[eé]dito\s+fiscal", texto, re.I):
         datos["es_pequeno"] = True
 
-    # Número de autorización (UUID) y número de DTE
+    # Número de autorización (UUID): se guarda aparte; NO es el número de factura
     m = re.search(r"Autorizaci[oó]n[\s:\.\-]*(?:N[uú]mero\s*)?(" + _UUID + ")", texto, re.I) or re.search("(" + _UUID + ")", texto)
     if m:
-        datos["numero_dte"] = m.group(1).upper()
-    m = re.search(r"N[uú]mero\s+(?:de\s+)?DTE[\s:\.\-#]*([0-9]+)", texto, re.I) or re.search(r"\bDTE\s*(?:No\.?|N[°º])?[\s:\.\-#]*([0-9]{5,})", texto, re.I)
-    if m:
-        datos["numero_dte_corto"] = m.group(1).strip()
-        if not datos["numero_dte"]:
-            datos["numero_dte"] = datos["numero_dte_corto"]
+        datos["numero_autorizacion"] = m.group(1).upper()
 
     m = re.search(r"\bSerie\b[\s:\.\-]*([A-Fa-f0-9]{6,})", texto, re.I)
     if m:
         datos["serie"] = m.group(1).upper()
+
+    # Número de Factura = Número de DTE
+    datos["numero_dte"] = _numero_dte(texto, datos["serie"])
+    datos["numero_dte_corto"] = datos["numero_dte"]
 
     # Fecha de emisión (primero junto a la etiqueta; si no, la primera fecha del documento)
     fecha_txt = _linea_tras_etiqueta(texto, r"Fecha(?:\s+y\s+hora)?\s+de\s+emisi[oó]n")
@@ -337,13 +487,16 @@ def _parse_texto_dte(texto):
         if val:
             datos["receptor_nombre"] = val
             break
-    if not datos["receptor_nombre"] and datos["receptor_nit"] == "CF":
+    if datos["receptor_nit"] == "CF":
         datos["receptor_nombre"] = "CONSUMIDOR FINAL"
 
     datos["total"] = _extraer_total(texto)
     datos["firma_electronica"] = _extraer_firma(texto)
-    if len(datos["numero_dte"]) > 40 or datos["numero_dte"] == datos["firma_electronica"]:
-        datos["numero_dte"] = datos["numero_dte_corto"]      # nunca usar la firma como número de DTE
+    if datos["numero_dte"] and datos["numero_dte"] in (datos["firma_electronica"], datos["numero_autorizacion"]):
+        datos["numero_dte"] = ""                             # nunca usar la firma ni el UUID como número de factura
+    if datos["firma_electronica"] and datos["firma_electronica"] == datos["numero_autorizacion"]:
+        datos["firma_electronica"] = ""
+    datos["numero_dte_corto"] = datos["numero_dte"]
     datos["idp_doc"] = 0.0
     datos["idp_mencionado"] = bool(re.search(r"\bIDP\b|Distribuci[oó]n\s+de\s+Petr[oó]leo|\bPETR[OÓ]LEO\b", texto, re.I))
     datos["texto"] = texto
@@ -396,7 +549,7 @@ def _extraer_datos_xml(data):
                 return el
         return None
 
-    datos = {"numero_dte": "", "numero_dte_corto": "", "serie": "", "fecha": None,
+    datos = {"numero_dte": "", "numero_dte_corto": "", "numero_autorizacion": "", "serie": "", "fecha": None,
              "emisor_nombre": "", "emisor_nit": "", "receptor_nombre": "", "receptor_nit": "",
              "total": 0.0, "iva_doc": None, "es_pequeno": False, "origen": "xml", "texto": ""}
     gen = primero("DatosGenerales")
@@ -411,13 +564,14 @@ def _extraer_datos_xml(data):
     if rc is not None:
         datos["receptor_nit"] = _limpiar_nit(rc.attrib.get("IDReceptor", ""))
         datos["receptor_nombre"] = (rc.attrib.get("NombreReceptor") or "").strip()
+        if datos["receptor_nit"] == "CF":
+            datos["receptor_nombre"] = "CONSUMIDOR FINAL"
     na = primero("NumeroAutorizacion")
     if na is not None:
-        datos["numero_dte"] = (na.text or "").strip().upper()
-        datos["numero_dte_corto"] = na.attrib.get("Numero", "")
+        datos["numero_autorizacion"] = (na.text or "").strip().upper()
+        datos["numero_dte"] = str(na.attrib.get("Numero", "")).strip()
+        datos["numero_dte_corto"] = datos["numero_dte"]
         datos["serie"] = na.attrib.get("Serie", "")
-        if not datos["numero_dte"]:
-            datos["numero_dte"] = datos["numero_dte_corto"]
     gt = primero("GranTotal")
     if gt is not None and (gt.text or "").strip():
         try:
@@ -1131,6 +1285,597 @@ def panel_detalle_factura(factura_id, pfx, empresa_id):
             st.error(f"❌ No se pudo vincular (no se modificó nada): {err}")
 
 # ==========================================
+# LIBROS CONTABLES EN PDF: folios por mes, unificación (Pequeño Contribuyente) y VAN / VIENEN
+# ==========================================
+MESES_NOMBRE = {"01": "Enero", "02": "Febrero", "03": "Marzo", "04": "Abril", "05": "Mayo", "06": "Junio", "07": "Julio",
+                "08": "Agosto", "09": "Septiembre", "10": "Octubre", "11": "Noviembre", "12": "Diciembre"}
+
+def _lineas_ajustadas(texto, ancho, fuente, tam, max_lineas):
+    """Parte el texto en líneas que caben en 'ancho' (nunca más de max_lineas) para que cada fila tenga alto fijo."""
+    texto = str(texto if texto is not None else "").strip()
+    if not texto:
+        return [""]
+    lineas, actual = [], ""
+
+    def cortar(palabra):
+        partes, cur = [], ""
+        for ch in palabra:
+            if stringWidth(cur + ch, fuente, tam) <= ancho:
+                cur += ch
+            else:
+                partes.append(cur)
+                cur = ch
+        partes.append(cur)
+        return partes
+
+    for pal in texto.split():
+        trozos = [pal] if stringWidth(pal, fuente, tam) <= ancho else cortar(pal)
+        for t in trozos:
+            prueba = (actual + " " + t).strip()
+            if stringWidth(prueba, fuente, tam) <= ancho:
+                actual = prueba
+            else:
+                if actual:
+                    lineas.append(actual)
+                actual = t
+    if actual:
+        lineas.append(actual)
+    if len(lineas) > max_lineas:
+        lineas = lineas[:max_lineas]
+        ult = lineas[-1]
+        while ult and stringWidth(ult + "...", fuente, tam) > ancho:
+            ult = ult[:-1]
+        lineas[-1] = ult + "..."
+    return lineas
+
+def _anchos_columnas(columnas, total):
+    fijos = {"Fecha": 50, "Serie": 54, "No. Factura": 92, "No. DTE": 92, "NIT Proveedor": 62, "NIT Cliente": 62}
+    anchos = {}
+    for col in columnas:
+        if col in fijos:
+            anchos[col] = fijos[col]
+        elif "(Q)" in col:
+            anchos[col] = 64
+    flexibles = [col for col in columnas if col not in anchos]
+    resto = total - sum(anchos.values())
+    for col in flexibles:
+        anchos[col] = max(resto / max(len(flexibles), 1), 60)
+    suma = sum(anchos.values())
+    if suma > total:
+        anchos = {k: v * total / suma for k, v in anchos.items()}
+    return [anchos[col] for col in columnas]
+
+def exportar_libros_pdf(libros, empresa_nom, empresa_nit, resolucion_sat, folio_inicio=1, anio=None, mes=None):
+    """PDF de libros contables por mes.
+    - libros: lista de {"titulo": str, "df": DataFrame con columna 'Fecha'}. Con 2 libros (Compras y Ventas de un
+      Pequeño Contribuyente) se imprimen en el mismo PDF, mes a mes, con una sola correlatividad de folios.
+    - mes: '01'..'12' o None (todos los meses con movimiento). Cada mes/libro inicia en página nueva.
+    - Si un libro abarca más de una página: al pie de cada página una fila 'VAN' con el acumulado y, al inicio de la
+      siguiente (bajo los encabezados), una fila 'VIENEN' con el mismo acumulado. La última página lleva 'TOTAL'."""
+    FUENTE, FUENTE_B, TAM, LEAD = "Helvetica", "Helvetica-Bold", 6.5, 7.6
+    ROW_H, HDR_H, ANCHO = 19.0, 22.0, 718.0
+    PAG_W, PAG_H = landscape(letter)
+    M_IZQ, M_DER, M_SUP, M_INF = 25, 25, 30, 38
+    alto_util = PAG_H - M_SUP - M_INF - 12
+    anio = str(anio or hoy_gt().year)
+    esc = _xml_escape
+
+    if mes:
+        meses = [mes]
+    else:
+        meses = sorted({str(f)[5:7] for lb in libros for f in lb["df"]["Fecha"]
+                        if str(f)[:4] == anio and str(f)[5:7] in MESES_NOMBRE})
+    secciones = []
+    for m in meses:
+        tanda = []
+        for lb in libros:
+            d = lb["df"]
+            sel = d[d["Fecha"].astype(str).str.startswith(f"{anio}-{m}")].copy()
+            tanda.append((lb["titulo"], m, sel))
+        if any(not s[2].empty for s in tanda):
+            secciones.extend(tanda)
+    if not secciones:
+        return None
+
+    estilos = getSampleStyleSheet()
+    est_tit = ParagraphStyle('LB1', parent=estilos['Normal'], fontName='Helvetica-Bold', fontSize=12, leading=14, alignment=1, textColor=colors.HexColor("#1E3A8A"))
+    est_sub = ParagraphStyle('LB2', parent=estilos['Normal'], fontName='Helvetica', fontSize=8, leading=10, alignment=1)
+    cache_est = {}
+
+    def est_celda(alin, negrita):
+        k = (alin, negrita)
+        if k not in cache_est:
+            cache_est[k] = ParagraphStyle(f"LBC{alin}{int(negrita)}", parent=estilos['Normal'], fontName=FUENTE_B if negrita else FUENTE,
+                                          fontSize=TAM, leading=LEAD, alignment=alin)
+        return cache_est[k]
+
+    def bloque(titulo, m):
+        return [Paragraph(f"<b>{esc(str(empresa_nom).upper())}</b>", est_tit),
+                Paragraph(f"NIT: {esc(str(empresa_nit))} | <b>{esc(titulo.upper())}</b>", est_sub),
+                Paragraph(f"Período: {MESES_NOMBRE.get(m, m)} {anio} | Resolución SAT No.: {esc(str(resolucion_sat))}", est_sub),
+                Spacer(1, 8)]
+
+    alto_bloque = sum(f.wrap(ANCHO, 1000)[1] for f in bloque("Libro", "01"))
+    S = max(int((alto_util - alto_bloque - HDR_H - 12) // ROW_H), 5)      # filas por página (datos + VAN/VIENEN/TOTAL)
+
+    def celda(val, ancho, es_money, negrita=False, alin=0):
+        if es_money and isinstance(val, (int, float)):
+            txt, alin = f"Q {val:,.2f}", 2
+        else:
+            txt = "" if val is None else str(val)
+        lineas = _lineas_ajustadas(txt, ancho - 4, FUENTE_B if negrita else FUENTE, TAM, 2)
+        return Paragraph("<br/>".join(esc(x) for x in lineas), est_celda(alin, negrita))
+
+    def tabla_pagina(columnas, anchos, money, filas, vienen, abajo):
+        """abajo = (etiqueta, acumulados) con etiqueta 'VAN' o 'TOTAL'; vienen = acumulados o None."""
+        idx_lbl = max(columnas.index(money[0]) - 1, 0) if money else 0
+        data = [[Paragraph("<br/>".join(esc(x) for x in _lineas_ajustadas(col, anchos[j] - 4, FUENTE_B, TAM, 2)), est_celda(1, True))
+                 for j, col in enumerate(columnas)]]
+        especiales = []
+
+        def fila_especial(etq, acum):
+            f = []
+            for j, col in enumerate(columnas):
+                if col in money:
+                    f.append(celda(acum[col], anchos[j], True, True))
+                elif j == idx_lbl:
+                    f.append(celda(etq, anchos[j], False, True, alin=2))
+                else:
+                    f.append(celda("", anchos[j], False))
+            return f
+
+        if vienen is not None:
+            data.append(fila_especial("VIENEN", vienen))
+            especiales.append(len(data) - 1)
+        for fila in filas:
+            data.append([celda(fila[j], anchos[j], columnas[j] in money, False, 1 if columnas[j] in ("Fecha", "Serie") else 0)
+                         for j in range(len(columnas))])
+        if abajo is not None:
+            data.append(fila_especial(abajo[0], abajo[1]))
+            especiales.append(len(data) - 1)
+        t = Table(data, colWidths=anchos, rowHeights=[HDR_H] + [ROW_H] * (len(data) - 1))
+        est = [('BACKGROUND', (0, 0), (-1, 0), colors.HexColor("#E2E8F0")),
+               ('GRID', (0, 0), (-1, -1), 0.4, colors.HexColor("#94A3B8")),
+               ('VALIGN', (0, 0), (-1, -1), 'MIDDLE'),
+               ('LEFTPADDING', (0, 0), (-1, -1), 2), ('RIGHTPADDING', (0, 0), (-1, -1), 2),
+               ('TOPPADDING', (0, 0), (-1, -1), 1), ('BOTTOMPADDING', (0, 0), (-1, -1), 1)]
+        for i in especiales:
+            est.append(('BACKGROUND', (0, i), (-1, i), colors.HexColor("#F1F5F9")))
+        t.setStyle(TableStyle(est))
+        return t
+
+    story = []
+    for titulo, m, df_s in secciones:
+        columnas = list(df_s.columns)
+        money = [c_ for c_ in columnas if "(Q)" in c_]
+        anchos = _anchos_columnas(columnas, ANCHO)
+        d = df_s.copy()
+        for c_ in money:
+            d[c_] = pd.to_numeric(d[c_], errors="coerce").fillna(0.0)
+        d = d.sort_values("Fecha", kind="stable").reset_index(drop=True)
+        filas = d.values.tolist()
+        n = len(filas)
+
+        if n == 0:
+            story.extend(bloque(titulo, m))
+            aviso = [""] * len(columnas)
+            aviso[max(columnas.index(money[0]) - 1, 0) if money else 0] = "SIN MOVIMIENTOS EN EL PERÍODO"
+            story.append(tabla_pagina(columnas, anchos, [], [aviso], None, None))
+            story.append(PageBreak())
+            continue
+
+        paginas, i = [], 0
+        while i < n:
+            primera, resto = (i == 0), n - i
+            if primera and resto <= S - 1:
+                paginas.append((i, n, True, True)); i = n
+            elif (not primera) and resto <= S - 2:
+                paginas.append((i, n, False, True)); i = n
+            else:
+                cap = (S - 1) if primera else (S - 2)
+                paginas.append((i, i + cap, primera, False)); i += cap
+
+        acum = {c_: 0.0 for c_ in money}
+        for (ini, fin, primera, ultima) in paginas:
+            vienen = None if primera else dict(acum)
+            for fila in filas[ini:fin]:
+                for c_ in money:
+                    acum[c_] += float(fila[columnas.index(c_)])
+            abajo = ("TOTAL" if ultima else "VAN", dict(acum))
+            story.extend(bloque(titulo, m))
+            story.append(tabla_pagina(columnas, anchos, money, filas[ini:fin], vienen, abajo))
+            story.append(PageBreak())
+    if story and isinstance(story[-1], PageBreak):
+        story.pop()
+
+    buffer = io.BytesIO()
+    doc = SimpleDocTemplate(buffer, pagesize=landscape(letter), leftMargin=M_IZQ, rightMargin=M_DER, topMargin=M_SUP, bottomMargin=M_INF)
+
+    def pie(canvas, d_):
+        canvas.saveState()
+        canvas.setFont('Helvetica', 8)
+        canvas.drawRightString(PAG_W - 30, 16, f"Folio No. {int(folio_inicio) + d_.page - 1}  |  Resolución SAT: {resolucion_sat}")
+        canvas.restoreState()
+
+    doc.build(story, onFirstPage=pie, onLaterPages=pie)
+    buffer.seek(0)
+    return buffer
+
+def df_libro_compras(empresa_id):
+    col_idp = ', COALESCE(idp, 0) AS "IDP (Q)"' if st.session_state.get("schema_idp") else ""
+    conn = get_db_connection()
+    df = pd.read_sql_query(f"""
+        SELECT fecha AS "Fecha", serie AS "Serie", numero_factura AS "No. Factura",
+               tercero_nit AS "NIT Proveedor", tercero_nombre AS "Proveedor",
+               subtotal AS "Base Imponible (Q)", iva AS "Crédito Fiscal (Q)"{col_idp},
+               monto_ret_isr AS "Ret. ISR (Q)", total AS "Total (Q)"
+        FROM facturas WHERE empresa_id = %s AND tipo = 'COMPRA'
+        ORDER BY fecha ASC
+    """, conn, params=(str(empresa_id),))
+    conn.close()
+    return df
+
+def df_libro_ventas(empresa_id):
+    conn = get_db_connection()
+    df = pd.read_sql_query("""
+        SELECT fecha AS "Fecha", serie AS "Serie", numero_factura AS "No. DTE",
+               tercero_nit AS "NIT Cliente", tercero_nombre AS "Cliente",
+               subtotal AS "Base Imponible (Q)", iva AS "Débito Fiscal (Q)",
+               monto_ret_isr AS "Ret. ISR Soportada (Q)", total AS "Total (Q)"
+        FROM facturas WHERE empresa_id = %s AND tipo = 'VENTA'
+        ORDER BY fecha ASC
+    """, conn, params=(str(empresa_id),))
+    conn.close()
+    return df
+
+def ui_imprimir_libro(tipo, df_actual, empresa_id, info_empresa):
+    """Controles de impresión del libro: año, mes, folio inicial, resolución y, si es Pequeño Contribuyente, PDF unificado."""
+    es_compras = (tipo == "compras")
+    emp_nom, emp_nit, regimen = info_empresa[1], info_empresa[2], info_empresa[3]
+    titulo_c, titulo_v = "Libro de Compras y Servicios", "Libro de Ventas y Servicios"
+    p = "c" if es_compras else "v"
+    anios = sorted({str(f)[:4] for f in df_actual["Fecha"] if str(f)[:4].isdigit()}, reverse=True) or [str(hoy_gt().year)]
+    q1, q2, q3 = st.columns(3)
+    anio_sel = q1.selectbox("Año:", anios, key=f"lib_{p}_anio")
+    opciones_mes = ["Todos los meses"] + [f"{m} - {MESES_NOMBRE[m]}" for m in sorted(MESES_NOMBRE)]
+    mes_sel = q2.selectbox("Mes a imprimir:", opciones_mes, key=f"lib_{p}_mes")
+    folio_ini = q3.number_input("Folio inicial:", min_value=1, value=1, key=f"fol_{p}_sat")
+    res_sat = st.text_input("Resolución SAT:", value=("2026-5-100-01" if es_compras else "2026-5-100-02"), key=f"res_{p}_sat")
+    unificado = False
+    if "Pequeño" in str(regimen):
+        unificado = st.checkbox("Imprimir Compras y Ventas en un solo PDF (Pequeño Contribuyente): una misma correlatividad de folios por mes",
+                                value=True, key=f"lib_{p}_unif")
+    mes_codigo = None if mes_sel == "Todos los meses" else mes_sel[:2]
+    sufijo = f"{emp_nit}_{anio_sel}-{mes_codigo or 'todos'}"
+    if unificado:
+        df_c = df_actual if es_compras else df_libro_compras(empresa_id)
+        df_v = df_libro_ventas(empresa_id) if es_compras else df_actual
+        libros = [{"titulo": titulo_c, "df": df_c}, {"titulo": titulo_v, "df": df_v}]
+        nombre_pdf, etiqueta = f"Libros_Compras_Ventas_{sufijo}.pdf", "📄 Descargar PDF unificado (Compras y Ventas)"
+    else:
+        libros = [{"titulo": titulo_c if es_compras else titulo_v, "df": df_actual}]
+        nombre_pdf, etiqueta = f"Libro_{'Compras' if es_compras else 'Ventas'}_{sufijo}.pdf", "📄 Descargar Libro en PDF"
+    pdf = exportar_libros_pdf(libros, emp_nom, emp_nit, res_sat, int(folio_ini), anio_sel, mes_codigo)
+    if pdf is None:
+        st.info("No hay movimientos para el período seleccionado.")
+    else:
+        st.download_button(etiqueta, pdf, nombre_pdf, "application/pdf", key=f"dl_pdf_{p}")
+
+# ==========================================
+# ESTADOS FINANCIEROS EN FORMATO FORMAL (pantalla y PDF)
+# Títulos centrados y subrayados, grupos con subtotal, tres columnas de monto, certificación y firmas.
+# ==========================================
+import html as _html
+import calendar as _calendar
+
+MESES_ES = {1: "enero", 2: "febrero", 3: "marzo", 4: "abril", 5: "mayo", 6: "junio", 7: "julio",
+            8: "agosto", 9: "septiembre", 10: "octubre", 11: "noviembre", 12: "diciembre"}
+_UNID = ["cero", "uno", "dos", "tres", "cuatro", "cinco", "seis", "siete", "ocho", "nueve", "diez", "once", "doce", "trece",
+         "catorce", "quince", "dieciséis", "diecisiete", "dieciocho", "diecinueve", "veinte", "veintiuno", "veintidós",
+         "veintitrés", "veinticuatro", "veinticinco", "veintiséis", "veintisiete", "veintiocho", "veintinueve"]
+_DECE = {3: "treinta", 4: "cuarenta", 5: "cincuenta", 6: "sesenta", 7: "setenta", 8: "ochenta", 9: "noventa"}
+
+NOMBRE_GRUPO_N3 = {
+    "1.1.01": "Efectivo y Equivalentes", "1.1.02": "Cuentas por Cobrar", "1.1.03": "Impuestos por Acreditar", "1.1.04": "Inventarios",
+    "1.2.01": "Propiedad, Planta y Equipo", "2.1.01": "Cuentas por Pagar", "2.1.02": "IVA por Pagar",
+    "2.1.03": "Retenciones y Provisiones", "2.2.01": "Préstamos a Largo Plazo", "3.1.01": "Capital", "3.2.01": "Resultados del Ejercicio",
+    "4.1.01": "Ventas y Servicios", "4.2.01": "Otros Ingresos", "5.1.01": "Costo de Ventas",
+    "5.1.02": "Gastos Administrativos y de Ventas", "6.1.01": "Gastos Administrativos y de Ventas",
+    "6.2.01": "Gastos Financieros y Otros Gastos",
+}
+
+def fmt_q(valor):
+    """Monto contable: negativos entre paréntesis, dos decimales."""
+    try:
+        v = float(valor)
+    except Exception:
+        return ""
+    return f"({abs(v):,.2f})" if v < -0.004 else f"{abs(v):,.2f}" if abs(v) < 0.005 else f"{v:,.2f}"
+
+def _num_letras(n):
+    if n < 30:
+        return _UNID[n]
+    d, u = divmod(n, 10)
+    return _DECE[d] + ("" if u == 0 else " y " + _UNID[u])
+
+def _anio_letras(a):
+    if a == 2000:
+        return "dos mil"
+    if 2000 < a < 2100:
+        return "dos mil " + _num_letras(a - 2000)
+    if 1900 <= a < 2000:
+        return "mil novecientos" + ("" if a == 1900 else " " + _num_letras(a - 1900))
+    return str(a)
+
+def fecha_en_letras(d):
+    """31/10/2026 -> 'treinta y uno de octubre de dos mil veintiséis'."""
+    dia = "primero" if d.day == 1 else _num_letras(d.day)
+    return f"{dia} de {MESES_ES[d.month]} de {_anio_letras(d.year)}"
+
+def periodo_fechas(anio, mes=None):
+    """Primer y último día del mes (o del año si mes es None)."""
+    anio = int(anio)
+    if mes:
+        m = int(mes)
+        return date(anio, m, 1), date(anio, m, _calendar.monthrange(anio, m)[1])
+    return date(anio, 1, 1), date(anio, 12, 31)
+
+def _lineas_seccion(df_sec, con_grupos=True, marca=""):
+    """Líneas de una sección (cuentas con su monto; por grupo de 3er nivel con subtotal). df_sec: codigo, cuenta, total_mov."""
+    if df_sec is None or len(df_sec) == 0:
+        return [], 0.0
+    g = df_sec.groupby(["codigo", "cuenta"], as_index=False)["total_mov"].sum()
+    filas = sorted(((str(r.codigo), r.cuenta, round(float(r.total_mov), 2)) for r in g.itertuples()), key=lambda x: orden_codigo(x[0]))
+    total = round(sum(f[2] for f in filas), 2)
+    lineas = []
+    if not con_grupos:
+        for cod, cta, m in filas:
+            lineas.append({"tipo": "cuenta", "texto": cta, "c1": m})
+        return lineas, total
+    grupos = {}
+    for cod, cta, m in filas:
+        grupos.setdefault(".".join(cod.split(".")[:3]), []).append((cta, m))
+    for pref, cuentas in grupos.items():
+        lineas.append({"tipo": "grupo", "texto": NOMBRE_GRUPO_N3.get(pref, f"Cuentas {pref}"), "marca": marca})
+        for cta, m in cuentas:
+            lineas.append({"tipo": "cuenta", "texto": cta, "c1": m})
+        lineas[-1]["c2"] = round(sum(x[1] for x in cuentas), 2)       # subtotal del grupo en la última cuenta
+    return lineas, total
+
+def armar_estado_resultados(df_p, regimen):
+    """Estado de Resultados formal. df_p: codigo, cuenta, seccion, total_mov.
+    Ingresos operacionales - Costo de ventas = Utilidad bruta; - Gastos de operación = Utilidad de operación;
+    +/- Otros ingresos y gastos = Utilidad antes de ISR; - ISR = Utilidad neta."""
+    def sec(s):
+        return df_p[df_p["seccion"] == s]
+    ls_ing, ing = _lineas_seccion(sec("ING"), True, "(+)")
+    ls_cos, cos = _lineas_seccion(sec("COS"), False)
+    ls_gas, gas = _lineas_seccion(sec("GAS"), True, "(-)")
+    ls_oin, oin = _lineas_seccion(sec("OIN"), True, "(+)")
+    ls_oga, oga = _lineas_seccion(sec("OGA"), True, "(-)")
+    margen = round(ing - cos, 2)
+    operacion = round(margen - gas, 2)
+    otros_neto = round(oin - oga, 2)
+    antes_isr = round(operacion + otros_neto, 2)
+    impuesto, neta, tasa_desc = calcular_impuesto_renta(regimen, ing + oin, antes_isr)
+    L = []
+    L.append({"tipo": "titulo", "texto": "INGRESOS OPERACIONALES"}); L += ls_ing
+    L.append({"tipo": "total", "texto": "TOTAL INGRESOS OPERACIONALES (VENTAS Y SERVICIOS)", "c3": ing})
+    L.append({"tipo": "espacio"})
+    L.append({"tipo": "titulo", "texto": "COSTO DE VENTAS"}); L += ls_cos
+    L.append({"tipo": "total", "texto": "TOTAL COSTO DE VENTAS", "c3": cos})
+    L.append({"tipo": "espacio"})
+    L.append({"tipo": "resultado", "texto": "UTILIDAD BRUTA (GANANCIA / MARGEN BRUTO EN VENTAS)", "c3": margen})
+    L.append({"tipo": "espacio"})
+    L.append({"tipo": "titulo", "texto": "GASTOS DE OPERACIÓN"}); L += ls_gas
+    L.append({"tipo": "total", "texto": "TOTAL GASTOS DE OPERACIÓN", "c3": gas})
+    L.append({"tipo": "espacio"})
+    L.append({"tipo": "resultado", "texto": "UTILIDAD / PÉRDIDA EN OPERACIÓN", "c3": operacion})
+    if ls_oin or ls_oga:
+        L.append({"tipo": "espacio"})
+        L.append({"tipo": "titulo", "texto": "OTROS INGRESOS Y GASTOS"}); L += ls_oin + ls_oga
+        L.append({"tipo": "total", "texto": "NETO OTROS INGRESOS Y GASTOS", "c3": otros_neto})
+    L.append({"tipo": "espacio"})
+    L.append({"tipo": "resultado", "texto": "UTILIDAD / PÉRDIDA ANTES DE ISR", "c3": antes_isr})
+    L.append({"tipo": "linea3", "texto": f"(-) Impuesto Sobre la Renta (ISR) — {tasa_desc}", "c3": impuesto})
+    L.append({"tipo": "espacio"})
+    L.append({"tipo": "resultado", "texto": "UTILIDAD / PÉRDIDA DESPUÉS DE ISR", "c3": neta})
+    L.append({"tipo": "final", "texto": "UTILIDAD / PÉRDIDA NETA DEL EJERCICIO", "c3": neta})
+    return {"ing": ing, "oin": oin, "cos": cos, "gas": gas, "oga": oga, "margen": margen, "operacion": operacion,
+            "otros_neto": otros_neto, "antes_isr": antes_isr, "isr": impuesto, "neta": neta, "tasa_desc": tasa_desc, "lineas": L}
+
+def armar_balance_situacion(activos, pasivos, capital, m_imp, ganancia, tasa_txt):
+    """Balance de Situación formal: Activo (corriente / no corriente), Pasivo (corriente / no corriente), Patrimonio."""
+    def prep(df):
+        return pd.DataFrame({"codigo": [str(x) for x in df["codigo"]], "cuenta": list(df["nombre"]),
+                             "total_mov": [float(x) for x in df["Saldo"]]})
+    act, pas, pat = prep(activos), prep(pasivos), prep(capital)
+    if m_imp > 0:
+        pas = pd.concat([pas, pd.DataFrame([{"codigo": "2.1.03.99", "cuenta": f"Provisión ISR por Pagar ({tasa_txt})", "total_mov": float(m_imp)}])], ignore_index=True)
+    pat = pd.concat([pat, pd.DataFrame([{"codigo": "3.2.01.01", "cuenta": "Utilidad / Pérdida del Ejercicio", "total_mov": float(ganancia)}])], ignore_index=True)
+    L = []
+
+    def seccion(titulo, df, subgrupos, total_txt, marca, final=False):
+        L.append({"tipo": "titulo", "texto": titulo})
+        total_sec, usados = 0.0, set()
+        for pref, nombre in subgrupos:
+            sub = df[df["codigo"].str.startswith(pref + ".")]
+            if sub.empty:
+                continue
+            usados.update(sub.index)
+            L.append({"tipo": "subtitulo", "texto": nombre})
+            ls, t = _lineas_seccion(sub, True, marca)
+            L.extend(ls)
+            L.append({"tipo": "total", "texto": f"Total {nombre}", "c3": t})
+            total_sec += t
+        resto = df[~df.index.isin(usados)]
+        if not resto.empty:
+            L.append({"tipo": "subtitulo", "texto": "Otras cuentas"})
+            ls, t = _lineas_seccion(resto, True, marca)
+            L.extend(ls)
+            L.append({"tipo": "total", "texto": "Total Otras cuentas", "c3": t})
+            total_sec += t
+        L.append({"tipo": "final" if final else "resultado", "texto": total_txt, "c3": round(total_sec, 2)})
+        return round(total_sec, 2)
+
+    ta = seccion("ACTIVO", act, [("1.1", "Activo Corriente"), ("1.2", "Activo No Corriente")], "TOTAL ACTIVO", "(+)", final=True)
+    L.append({"tipo": "espacio"})
+    tp = seccion("PASIVO", pas, [("2.1", "Pasivo Corriente"), ("2.2", "Pasivo No Corriente")], "TOTAL PASIVO", "(+)")
+    L.append({"tipo": "espacio"})
+    tpt = seccion("PATRIMONIO / CAPITAL", pat, [("3.1", "Capital"), ("3.2", "Resultados del Ejercicio")], "TOTAL PATRIMONIO", "(+)")
+    L.append({"tipo": "espacio"})
+    L.append({"tipo": "final", "texto": "TOTAL PASIVO Y PATRIMONIO", "c3": round(tp + tpt, 2)})
+    return {"lineas": L, "activo": ta, "pasivo": tp, "patrimonio": tpt}
+
+def lineas_a_df(lineas):
+    """Tabla plana (Excel / vista de tabla) del estado financiero."""
+    filas = []
+    for l in lineas:
+        t = l.get("tipo")
+        if t == "espacio":
+            continue
+        sangria = {"grupo": "   ", "cuenta": "      ", "linea3": "   "}.get(t, "")
+        filas.append({"Concepto": sangria + l.get("texto", ""), "Detalle (Q)": l.get("c1", ""),
+                      "Subtotal (Q)": l.get("c2", ""), "Total (Q)": l.get("c3", "")})
+    return pd.DataFrame(filas)
+
+def html_estado_financiero(lineas, titulo, empresa_nom, empresa_nit, periodo_txt, nivel=None):
+    """Vista en pantalla del estado financiero con el mismo formato del PDF."""
+    e = _html.escape
+    celda = "padding:2px 6px;text-align:right;white-space:nowrap;"
+    filas = []
+    for l in lineas:
+        t = l.get("tipo")
+        if t == "espacio":
+            filas.append("<tr><td colspan='5' style='height:10px'></td></tr>")
+            continue
+        if t == "titulo":
+            filas.append(f"<tr><td colspan='5' style='text-align:center;padding:12px 0 4px 0'><u>{e(l['texto'])}</u></td></tr>")
+            continue
+        if t == "subtitulo":
+            filas.append(f"<tr><td colspan='5' style='padding:8px 0 2px 0;font-weight:bold'>{e(l['texto'])}</td></tr>")
+            continue
+        sangria = {"grupo": 14, "cuenta": 30, "linea3": 14}.get(t, 0)
+        peso = "font-weight:bold;" if t in ("resultado", "final") else ""
+
+        def monto(clave, linea_inf=False, doble=False):
+            v = l.get(clave)
+            if v is None or v == "":
+                return f"<td style='{celda}'></td>"
+            borde = "border-bottom:3px double #111;" if doble else ("border-bottom:1px solid #111;" if linea_inf else "")
+            return f"<td style='{celda}{borde}{peso}'>{e(fmt_q(v))}</td>"
+
+        c1 = monto("c1")
+        c2 = monto("c2", linea_inf=True)
+        c3 = monto("c3", linea_inf=(t in ("total", "resultado")), doble=(t == "final"))
+        filas.append(f"<tr><td style='width:34px;font-size:11px'>{e(l.get('marca', ''))}</td>"
+                     f"<td style='padding:2px 6px 2px {sangria}px;{peso}'>{e(l.get('texto', ''))}</td>{c1}{c2}{c3}</tr>")
+    cabecera = (f"<div style='text-align:center;line-height:1.5'><div style='font-size:21px'>{e(titulo)}</div>"
+                f"<div style='font-size:15px'>{e(str(empresa_nom))}</div><div>NIT: {e(str(empresa_nit))}</div>"
+                f"<div>{e(periodo_txt)}</div><div>(Expresado en Quetzales)</div>"
+                + (f"<div>Nivel {int(nivel)}</div>" if nivel else "") + "</div>")
+    return ("<div style='max-width:780px;margin:auto;font-family:Arial,Helvetica,sans-serif;font-size:13px;color:#111;background:#fff;"
+            "padding:20px 26px;border:1px solid #CBD5E1;border-radius:8px'>" + cabecera +
+            "<table style='width:100%;border-collapse:collapse;margin-top:14px'>" + "".join(filas) + "</table></div>")
+
+def exportar_estado_financiero_pdf(lineas, titulo, empresa_nom, empresa_nit, periodo_txt, folio_inicio=1, certificacion=None,
+                                   nivel=None, fecha_cierre=None, tipo_cert="resultados"):
+    """PDF del estado financiero en formato formal, con 'Folio # N' arriba a la derecha y, opcionalmente,
+    certificación del Perito Contador con firmas de Contador y Representante Legal."""
+    esc = _xml_escape
+    PAG_W, PAG_H = letter
+    base = getSampleStyleSheet()["Normal"]
+
+    def est(tam=8.5, alin=0, indent=0, nombre="x"):
+        return ParagraphStyle(f"EF{nombre}{tam}{alin}{indent}", parent=base, fontName="Helvetica", fontSize=tam, leading=tam + 2.2,
+                              alignment=alin, leftIndent=indent)
+
+    def p(texto, negrita=False, alin=0, indent=0, tam=8.5):
+        t = esc(str(texto))
+        return Paragraph(f"<b>{t}</b>" if negrita else t, est(tam, alin, indent))
+
+    story = [Paragraph(esc(titulo), est(17, 1, 0, "t")), Paragraph(esc(str(empresa_nom)), est(12.5, 1, 0, "e")),
+             Paragraph(f"NIT: {esc(str(empresa_nit))}", est(9.5, 1, 0, "s")), Paragraph(esc(periodo_txt), est(9.5, 1, 0, "s")),
+             Paragraph("(Expresado en Quetzales)", est(9.5, 1, 0, "s"))]
+    if nivel:
+        story.append(Paragraph(f"Nivel {int(nivel)}", est(9.5, 1, 0, "s")))
+    story.append(Spacer(1, 14))
+
+    COLW = [28, 262, 72, 72, 78]
+    data, cmds, alturas = [], [], []
+    for l in lineas:
+        t, r = l.get("tipo"), len(data)
+        if t == "espacio":
+            data.append([""] * 5)
+            alturas.append(7)
+            continue
+        if t in ("titulo", "subtitulo"):
+            txt = f"<u>{esc(l['texto'])}</u>" if t == "titulo" else f"<b>{esc(l['texto'])}</b>"
+            data.append([Paragraph(txt, est(9, 1 if t == "titulo" else 0, 0, "h")), "", "", "", ""])
+            cmds.append(("SPAN", (0, r), (4, r)))
+            alturas.append(18 if t == "titulo" else 15)
+            continue
+        sangria = {"grupo": 10, "cuenta": 24, "linea3": 10}.get(t, 0)
+        fuerte = t in ("resultado", "final")
+        fila = [p(l.get("marca", ""), tam=7.5), p(l.get("texto", ""), fuerte, 0, sangria)]
+        for clave in ("c1", "c2", "c3"):
+            v = l.get(clave)
+            fila.append(p(fmt_q(v), fuerte, 2) if v not in (None, "") else "")
+        data.append(fila)
+        alturas.append(13.5)
+        if l.get("c2") not in (None, ""):
+            cmds.append(("LINEBELOW", (3, r), (3, r), 0.6, colors.black))
+        if t in ("total", "resultado") and l.get("c3") not in (None, ""):
+            cmds.append(("LINEBELOW", (4, r), (4, r), 0.6, colors.black))
+        if t == "final":
+            cmds += [("LINEABOVE", (4, r), (4, r), 0.5, colors.black), ("LINEBELOW", (4, r), (4, r), 1.8, colors.black)]
+    tabla = Table(data, colWidths=COLW, rowHeights=alturas)
+    tabla.setStyle(TableStyle([("VALIGN", (0, 0), (-1, -1), "MIDDLE"), ("LEFTPADDING", (0, 0), (-1, -1), 2),
+                               ("RIGHTPADDING", (0, 0), (-1, -1), 3), ("TOPPADDING", (0, 0), (-1, -1), 1),
+                               ("BOTTOMPADDING", (0, 0), (-1, -1), 1)] + cmds))
+    story.append(tabla)
+
+    if certificacion is not None:
+        nombre = certificacion.get("nombre") or "______________________________"
+        sat = certificacion.get("sat") or "____________"
+        fecha_txt = fecha_en_letras(fecha_cierre) if fecha_cierre else "________________"
+        cierre = (f"refleja su situación financiera al {fecha_txt}" if tipo_cert == "situacion"
+                  else f"refleja sus resultados de operación por el período de imposición que terminó el {fecha_txt}")
+        texto = (f"El infrascrito {nombre}, Perito Contador inscrito ante la Superintendencia de Administración Tributaria (SAT) "
+                 f"bajo el número {sat}, CERTIFICA: Que el estado financiero que antecede fue elaborado conforme a los registros "
+                 f"contables del contribuyente y que el mismo {cierre}.")
+        firmas = Table([["f. ______________________________", "f. ______________________________"], ["Contador", "Representante Legal"]],
+                       colWidths=[240, 240])
+        firmas.setStyle(TableStyle([("ALIGN", (0, 0), (-1, -1), "CENTER"), ("FONTSIZE", (0, 0), (-1, -1), 8.5),
+                                    ("TOPPADDING", (0, 1), (-1, 1), 1)]))
+        story.append(KeepTogether([Spacer(1, 22), Paragraph(esc(texto), est(8.5, 4, 0, "c")), Spacer(1, 10),
+                                   Paragraph(f"Guatemala, {esc(fecha_txt)}.", est(8.5, 1, 0, "d")), Spacer(1, 40), firmas]))
+
+    buffer = io.BytesIO()
+    doc = SimpleDocTemplate(buffer, pagesize=letter, leftMargin=40, rightMargin=40, topMargin=58, bottomMargin=40)
+
+    def folio(canvas, d_):
+        canvas.saveState()
+        canvas.setFont("Helvetica", 9)
+        canvas.drawRightString(PAG_W - 40, PAG_H - 36, f"Folio # {int(folio_inicio) + d_.page - 1}")
+        canvas.restoreState()
+
+    doc.build(story, onFirstPage=folio, onLaterPages=folio)
+    buffer.seek(0)
+    return buffer
+
+def ui_opciones_impresion(pfx):
+    """Folio inicial y datos de la certificación del Perito Contador para el PDF."""
+    with st.expander("🖨️ Opciones de impresión del PDF (folio y certificación)"):
+        a1, a2 = st.columns(2)
+        folio = a1.number_input("Folio inicial", min_value=1, value=1, key=f"{pfx}_folio")
+        incluir = a2.checkbox("Incluir certificación del Perito Contador y firmas", value=True, key=f"{pfx}_cert")
+        n1, n2 = st.columns(2)
+        nombre = n1.text_input("Nombre del Perito Contador", key=f"{pfx}_cont_nom")
+        sat = n2.text_input("Número de registro SAT del Contador", key=f"{pfx}_cont_sat")
+    return {"folio": int(folio), "incluir": incluir, "nombre": nombre.strip(), "sat": sat.strip()}
+
+# ==========================================
 # EXPORTACIÓN PDF FISCAL Y REPORTES
 # ==========================================
 def _celda_pdf(val):
@@ -1435,7 +2180,7 @@ elif selected_menu in ["🛒 Factura de Compras", "🛒 Compras y Gastos"]:
 
         opciones_debe = [f"{r['codigo']} - {r['nombre']}" for _, r in cuentas_gasto.iterrows()]
         opciones_haber = [f"{r['codigo']} - {r['nombre']}" for _, r in cuentas_pasivo_pago.iterrows()]
-        lista_cuentas_debe = opciones_debe if opciones_debe else ["5.1.01.01 - Compras de Mercadería"]
+        lista_cuentas_debe = opciones_debe if opciones_debe else ["6.1.01.99 - Gastos Generales"]
 
         # Selector de modalidad: Documento Fiscal (PDF/Manual) o No Fiscal (Vales/Recibos)
         tipo_doc = st.radio("Tipo de Documento:", ["📄 Factura DTE / Fiscal SAT", "🧾 Documento No Fiscal (Vale / Recibo)"], horizontal=True, key="c_tipodoc")
@@ -1508,7 +2253,12 @@ elif selected_menu in ["🛒 Factura de Compras", "🛒 Compras y Gastos"]:
             idx_h = next((i for i, x in enumerate(opciones_haber) if cod_h_def in x), 0)
 
             c6, c7 = st.columns(2)
-            cod_d_def = "1.1.04.01" if es_inventario else "5.1.01.01"
+            if es_inventario:
+                cod_d_def = "1.1.04.01"                      # mercadería: entra al Inventario (el costo de ventas sale del Kárdex)
+            elif tipo_adquisicion.startswith("🛍️"):
+                cod_d_def = "1.2.01.01"                      # bien de uso operativo
+            else:
+                cod_d_def = "6.1.01.99" if any("6.1.01.99" in x for x in lista_cuentas_debe) else "5.1.02.99"
             idx_def_debe = next((i for i, x in enumerate(lista_cuentas_debe) if cod_d_def in x), 0)
             cuenta_debe = c6.selectbox("Cuenta de Cargo / DEBE *", lista_cuentas_debe, index=idx_def_debe, key=f"fc_cdebe_{cod_d_def}")
             cuenta_haber = c7.selectbox("Cuenta de Abono / HABER *", opciones_haber if opciones_haber else ["2.1.01.01 - Proveedores / Cuentas por Pagar"], index=idx_h, key=f"fc_chaber_{cod_h_def}")
@@ -3176,30 +3926,16 @@ elif selected_menu == "📦 Control de Inventarios (Kárdex)":
 elif selected_menu == "📋 Libro de Compras (SAT)":
     if not selected_emp_id: st.stop()
     st.title(f"📋 Libro de Compras Tributario — {selected_empresa_info[1]}")
-    col_idp_libro = ', COALESCE(idp, 0) AS "IDP (Q)"' if st.session_state.get("schema_idp") else ""
-    conn = get_db_connection()
-    df_c_sat = pd.read_sql_query(f"""
-        SELECT fecha AS "Fecha", serie AS "Serie", numero_factura AS "No. Factura",
-               tercero_nit AS "NIT Proveedor", tercero_nombre AS "Proveedor",
-               subtotal AS "Base Imponible (Q)", iva AS "Crédito Fiscal (Q)"{col_idp_libro},
-               monto_ret_isr AS "Ret. ISR (Q)", total AS "Total (Q)"
-        FROM facturas WHERE empresa_id = %s AND tipo = 'COMPRA'
-        ORDER BY fecha ASC
-    """, conn, params=(str(selected_emp_id),))
-    conn.close()
+    df_c_sat = df_libro_compras(selected_emp_id)
 
     if not df_c_sat.empty:
         st.dataframe(df_c_sat, use_container_width=True)
-        c_e1, c_e2 = st.columns(2)
         buff_c = io.BytesIO()
         df_c_sat.to_excel(buff_c, index=False, engine='openpyxl')
-        c_e1.download_button("📥 Descargar Libro en Excel (.xlsx)", buff_c.getvalue(), f"Libro_Compras_{selected_empresa_info[2]}.xlsx")
-
-        with c_e2:
-            r_sat_c = st.text_input("Resolución SAT:", value="2026-5-100-01", key="res_c_sat")
-            f_ini_c = st.number_input("Folio Inicial:", min_value=1, value=1, key="fol_c_sat")
-            pdf_bytes_c = exportar_libro_pdf(df_c_sat, "Libro de Compras y Servicios", selected_empresa_info[1], selected_empresa_info[2], r_sat_c, f_ini_c)
-            st.download_button("📄 Descargar Libro en PDF", pdf_bytes_c, f"Libro_Compras_{selected_empresa_info[2]}.pdf", "application/pdf")
+        st.download_button("📥 Descargar Libro en Excel (.xlsx)", buff_c.getvalue(), f"Libro_Compras_{selected_empresa_info[2]}.xlsx")
+        st.markdown("---")
+        st.subheader("🖨️ Imprimir en PDF por mes (con folios)")
+        ui_imprimir_libro("compras", df_c_sat, selected_emp_id, selected_empresa_info)
     else:
         st.info("Sin registros de compras.")
 
@@ -3209,29 +3945,16 @@ elif selected_menu == "📋 Libro de Compras (SAT)":
 elif selected_menu == "📋 Libro de Ventas (SAT)":
     if not selected_emp_id: st.stop()
     st.title(f"📋 Libro de Ventas Tributario — {selected_empresa_info[1]}")
-    conn = get_db_connection()
-    df_v_sat = pd.read_sql_query("""
-        SELECT fecha AS "Fecha", serie AS "Serie", numero_factura AS "No. DTE",
-               tercero_nit AS "NIT Cliente", tercero_nombre AS "Cliente",
-               subtotal AS "Base Imponible (Q)", iva AS "Débito Fiscal (Q)",
-               monto_ret_isr AS "Ret. ISR Soportada (Q)", total AS "Total (Q)"
-        FROM facturas WHERE empresa_id = %s AND tipo = 'VENTA'
-        ORDER BY fecha ASC
-    """, conn, params=(str(selected_emp_id),))
-    conn.close()
+    df_v_sat = df_libro_ventas(selected_emp_id)
 
     if not df_v_sat.empty:
         st.dataframe(df_v_sat, use_container_width=True)
-        col_v1, col_v2 = st.columns(2)
         buff_v = io.BytesIO()
         df_v_sat.to_excel(buff_v, index=False, engine='openpyxl')
-        col_v1.download_button("📥 Descargar Libro en Excel (.xlsx)", buff_v.getvalue(), f"Libro_Ventas_{selected_empresa_info[2]}.xlsx")
-
-        with col_v2:
-            r_sat_v = st.text_input("Resolución SAT:", value="2026-5-100-02", key="res_v_sat")
-            f_ini_v = st.number_input("Folio Inicial:", min_value=1, value=1, key="fol_v_sat")
-            pdf_bytes_v = exportar_libro_pdf(df_v_sat, "Libro de Ventas y Servicios", selected_empresa_info[1], selected_empresa_info[2], r_sat_v, f_ini_v)
-            st.download_button("📄 Descargar Libro en PDF", pdf_bytes_v, f"Libro_Ventas_{selected_empresa_info[2]}.pdf", "application/pdf")
+        st.download_button("📥 Descargar Libro en Excel (.xlsx)", buff_v.getvalue(), f"Libro_Ventas_{selected_empresa_info[2]}.xlsx")
+        st.markdown("---")
+        st.subheader("🖨️ Imprimir en PDF por mes (con folios)")
+        ui_imprimir_libro("ventas", df_v_sat, selected_emp_id, selected_empresa_info)
     else:
         st.info("Sin registros de ventas.")
 
@@ -3415,7 +4138,7 @@ elif selected_menu == "🏛️ Balance Situación Financiera":
         if not df_sit_raw.empty:
             # Saldo natural: Activo y Gasto son deudores (debe - haber); Pasivo, Capital e Ingreso son acreedores (haber - debe)
             df_sit_raw['saldo'] = df_sit_raw.apply(
-                lambda r: (r['tot_debe'] - r['tot_haber']) if r['tipo'] in ('Activo', 'Gasto') else (r['tot_haber'] - r['tot_debe']), axis=1
+                lambda r: (r['tot_debe'] - r['tot_haber']) if r['tipo'] in ('Activo', 'Gasto', 'Costo') else (r['tot_haber'] - r['tot_debe']), axis=1
             )
             # Matriz horizontal
             piv_sit = df_sit_raw[df_sit_raw['tipo'].isin(['Activo', 'Pasivo', 'Capital'])].pivot_table(
@@ -3432,7 +4155,7 @@ elif selected_menu == "🏛️ Balance Situación Financiera":
             for m_k in cols_m:
                 sub_m = df_sit_raw[df_sit_raw['mes'] == m_k]
                 ing_m = sub_m[sub_m['tipo'] == 'Ingreso']['saldo'].sum()
-                gas_m = sub_m[sub_m['tipo'] == 'Gasto']['saldo'].sum()
+                gas_m = sub_m[sub_m['tipo'].isin(['Gasto', 'Costo'])]['saldo'].sum()
                 ut_m = ing_m - gas_m
                 imp_m, gan_m, _ = calcular_impuesto_renta(selected_empresa_info[3], ing_m, ut_m)
                 fila_ganancia[m_k] = gan_m
@@ -3473,11 +4196,11 @@ elif selected_menu == "🏛️ Balance Situación Financiera":
         if not df_s_rep.empty:
             # Saldo natural: Activo y Gasto son deudores; Pasivo, Capital e Ingreso son acreedores
             df_s_rep['Saldo'] = df_s_rep.apply(
-                lambda r: (r['tot_debe'] - r['tot_haber']) if r['tipo'] in ('Activo', 'Gasto') else (r['tot_haber'] - r['tot_debe']), axis=1
+                lambda r: (r['tot_debe'] - r['tot_haber']) if r['tipo'] in ('Activo', 'Gasto', 'Costo') else (r['tot_haber'] - r['tot_debe']), axis=1
             )
             # Cálculo de ganancia
             tot_ing = df_s_rep[df_s_rep['tipo'] == 'Ingreso']['Saldo'].sum()
-            tot_gas = df_s_rep[df_s_rep['tipo'] == 'Gasto']['Saldo'].sum()
+            tot_gas = df_s_rep[df_s_rep['tipo'].isin(['Gasto', 'Costo'])]['Saldo'].sum()
             ut_ant = tot_ing - tot_gas
             m_imp, ganancia_neta_sit, tasa_txt = calcular_impuesto_renta(selected_empresa_info[3], tot_ing, ut_ant)
 
@@ -3498,25 +4221,23 @@ elif selected_menu == "🏛️ Balance Situación Financiera":
             c4.metric("Diferencia de Cuadratura", f"Q {diff_cuad:,.2f}", delta="Cuadrado ✅" if abs(diff_cuad) < 0.05 else "Revisar ⚠️")
 
             st.markdown("---")
-            filas_sit_clas = []
-            for _, r in activos.iterrows():
-                filas_sit_clas.append({"Clasificación": "ACTIVO", "Cuenta": f"{r['codigo']} - {r['nombre']}", "Monto (Q)": r['Saldo']})
-            for _, r in pasivos.iterrows():
-                filas_sit_clas.append({"Clasificación": "PASIVO", "Cuenta": f"{r['codigo']} - {r['nombre']}", "Monto (Q)": r['Saldo']})
-            if m_imp > 0:
-                filas_sit_clas.append({"Clasificación": "PASIVO", "Cuenta": f"2.1.03.99 - Provisión ISR por Pagar ({tasa_txt})", "Monto (Q)": m_imp})
-            for _, r in capital.iterrows():
-                filas_sit_clas.append({"Clasificación": "PATRIMONIO", "Cuenta": f"{r['codigo']} - {r['nombre']}", "Monto (Q)": r['Saldo']})
-            filas_sit_clas.append({"Clasificación": "PATRIMONIO", "Cuenta": "3.2.01.01 - Ganancia Neta del Ejercicio", "Monto (Q)": ganancia_neta_sit})
+            bal = armar_balance_situacion(activos, pasivos, capital, m_imp, ganancia_neta_sit, tasa_txt)
+            f_ini_b, f_fin_b = periodo_fechas(anio_sit, mes_sit if modo_sit == "📅 Por Mes" else None)
+            periodo_bal = f"Al {f_fin_b:%d/%m/%Y}"
+            st.markdown(html_estado_financiero(bal["lineas"], "BALANCE DE SITUACIÓN FINANCIERA", selected_empresa_info[1], selected_empresa_info[2], periodo_bal, nivel=4),
+                        unsafe_allow_html=True)
+            df_sit_final = lineas_a_df(bal["lineas"])
+            with st.expander("📋 Ver como tabla"):
+                st.dataframe(df_sit_final, use_container_width=True)
 
-            df_sit_final = pd.DataFrame(filas_sit_clas)
-            st.dataframe(df_sit_final, use_container_width=True)
-
+            opts_bal = ui_opciones_impresion("bal")
+            cert_bal = {"nombre": opts_bal["nombre"], "sat": opts_bal["sat"]} if opts_bal["incluir"] else None
             col_ds1, col_ds2 = st.columns(2)
             s_xls2 = io.BytesIO()
             df_sit_final.to_excel(s_xls2, index=False, engine='openpyxl')
             col_ds1.download_button("📥 Descargar Balance Situación en Excel (.xlsx)", s_xls2.getvalue(), f"Situacion_Financiera_{periodo_label}.xlsx")
-            pdf_s = exportar_reporte_pdf(df_sit_final, f"Balance de Situación Financiera - {periodo_label}", selected_empresa_info[1], selected_empresa_info[2])
+            pdf_s = exportar_estado_financiero_pdf(bal["lineas"], "BALANCE DE SITUACIÓN FINANCIERA", selected_empresa_info[1], selected_empresa_info[2],
+                                                   periodo_bal, opts_bal["folio"], cert_bal, nivel=4, fecha_cierre=f_fin_b, tipo_cert="situacion")
             col_ds2.download_button("📄 Descargar Balance Situación en PDF", pdf_s, f"Situacion_Financiera_{periodo_label}.pdf", "application/pdf")
         else:
             st.info("Sin registros en este período.")
@@ -3539,148 +4260,116 @@ elif selected_menu == "📉 Estado de Resultados":
     col_e3.color_picker("Color de Cabecera:", value="#1E3A8A", key="er_col_pic")
 
     meses_nombres = {"01":"Enero", "02":"Febrero", "03":"Marzo", "04":"Abril", "05":"Mayo", "06":"Junio", "07":"Julio", "08":"Agosto", "09":"Septiembre", "10":"Octubre", "11":"Noviembre", "12":"Diciembre"}
+    mes_er = None
+    if modo_er == "📅 Mes Específico":
+        mes_er = st.selectbox("Seleccionar Mes:", list(meses_nombres.keys()), index=hoy_gt().month - 1,
+                              format_func=lambda x: f"{x} - {meses_nombres[x]}", key="er_mes_sel")
 
-    if modo_er == "🌐 Histórico Acumulado (Mes a Mes)":
-        q_er_acum = """
-            SELECT d.codigo_cuenta, d.nombre_cuenta, n.tipo,
-                   SUBSTRING(d.fecha FROM 6 FOR 2) AS mes,
-                   SUM(CASE WHEN n.tipo = 'Ingreso' THEN (d.haber - d.debe) ELSE (d.debe - d.haber) END) AS total_mov
-            FROM libro_diario d
-            JOIN nomenclatura n ON d.codigo_cuenta = n.codigo AND d.empresa_id = n.empresa_id
-            WHERE d.empresa_id = %s AND SUBSTRING(d.fecha FROM 1 FOR 4) = %s AND n.tipo IN ('Ingreso', 'Gasto')
-            GROUP BY d.codigo_cuenta, d.nombre_cuenta, n.tipo, SUBSTRING(d.fecha FROM 6 FOR 2)
-            ORDER BY d.codigo_cuenta
-        """
-        df_er_raw = pd.read_sql_query(q_er_acum, conn, params=(str(selected_emp_id), str(anio_er)))
-        conn.close()
+    # Movimiento por cuenta y mes. Costo de Ventas = solo cuentas de costo (5.x), alimentadas por la salida del Kárdex.
+    q_er = """
+        SELECT d.codigo_cuenta AS codigo, d.nombre_cuenta AS cuenta, n.tipo AS tipo,
+               SUBSTRING(d.fecha FROM 6 FOR 2) AS mes,
+               SUM(CASE WHEN n.tipo = 'Ingreso' THEN (d.haber - d.debe) ELSE (d.debe - d.haber) END) AS total_mov
+        FROM libro_diario d
+        JOIN nomenclatura n ON d.codigo_cuenta = n.codigo AND d.empresa_id = n.empresa_id
+        WHERE d.empresa_id = %s AND SUBSTRING(d.fecha FROM 1 FOR 4) = %s AND n.tipo IN ('Ingreso', 'Costo', 'Gasto')
+        GROUP BY d.codigo_cuenta, d.nombre_cuenta, n.tipo, SUBSTRING(d.fecha FROM 6 FOR 2)
+        ORDER BY d.codigo_cuenta"""
+    df_er = pd.read_sql_query(q_er, conn, params=(str(selected_emp_id), str(anio_er)))
+    conn.close()
 
-        if not df_er_raw.empty:
-            cols_meses_keys = sorted(meses_nombres.keys())
+    if df_er.empty:
+        st.info("Sin operaciones registradas en este ejercicio fiscal.")
+    else:
+        df_er["total_mov"] = pd.to_numeric(df_er["total_mov"], errors="coerce").fillna(0.0)
+        df_er["seccion"] = [seccion_er(c_, t_) for c_, t_ in zip(df_er["codigo"], df_er["tipo"])]
+        regimen_er = selected_empresa_info[3]
 
-            # Pivot table estructurada de arriba hacia abajo
-            # 1. Ingresos
-            df_i = df_er_raw[df_er_raw['tipo'] == 'Ingreso'].pivot_table(index=['codigo_cuenta', 'nombre_cuenta'], columns='mes', values='total_mov', aggfunc='sum', fill_value=0.0).reset_index()
-            # 2. Costo de ventas (5.1.01)
-            df_c = df_er_raw[(df_er_raw['tipo'] == 'Gasto') & (df_er_raw['codigo_cuenta'].str.startswith('5.1.01'))].pivot_table(index=['codigo_cuenta', 'nombre_cuenta'], columns='mes', values='total_mov', aggfunc='sum', fill_value=0.0).reset_index()
-            # 3. Gastos operativos
-            df_g = df_er_raw[(df_er_raw['tipo'] == 'Gasto') & (~df_er_raw['codigo_cuenta'].str.startswith('5.1.01'))].pivot_table(index=['codigo_cuenta', 'nombre_cuenta'], columns='mes', values='total_mov', aggfunc='sum', fill_value=0.0).reset_index()
+        if modo_er == "🌐 Histórico Acumulado (Mes a Mes)":
+            cols_meses = sorted(meses_nombres.keys())
+            vacio = {m: "" for m in cols_meses}
+            filas = []
 
-            filas_er_matriz = []
+            def monto_sec(sec, m):
+                return round(float(df_er[(df_er["seccion"] == sec) & (df_er["mes"] == m)]["total_mov"].sum()), 2)
 
-            # Función auxiliar para renglones
-            def agregar_bloque(df_sub, nombre_bloque):
-                if not df_sub.empty:
-                    for m in cols_meses_keys:
-                        if m not in df_sub.columns: df_sub[m] = 0.0
-                    for _, r in df_sub.iterrows():
-                        fila = {"Rubro Contable": f"{r['codigo_cuenta']} - {r['nombre_cuenta']}", "Sección": nombre_bloque}
-                        for m in cols_meses_keys: fila[m] = float(r[m])
-                        fila['TOTAL ACUMULADO (Q)'] = sum([fila[m] for m in cols_meses_keys])
-                        filas_er_matriz.append(fila)
+            def fila_valores(concepto, valores):
+                f = {"Concepto": concepto}
+                f.update({m: valores[m] for m in cols_meses})
+                f["TOTAL ACUMULADO (Q)"] = round(sum(valores[m] for m in cols_meses), 2)
+                return f
 
-            # Renglones formales
-            agregar_bloque(df_i, "(+) INGRESOS OPERACIONALES")
-            agregar_bloque(df_c, "(-) COSTO DE VENTAS")
-            agregar_bloque(df_g, "(-) GASTOS OPERATIVOS")
+            def bloque_sec(titulo, sec, total_txt):
+                filas.append({"Concepto": titulo, **vacio, "TOTAL ACUMULADO (Q)": ""})
+                sub = df_er[df_er["seccion"] == sec]
+                cuentas = sorted({(r.codigo, r.cuenta) for r in sub.itertuples()}, key=lambda x: orden_codigo(x[0]))
+                for cod_, cta_ in cuentas:
+                    g = sub[(sub["codigo"] == cod_) & (sub["cuenta"] == cta_)]
+                    filas.append(fila_valores(f"      {cta_}", {m: round(float(g[g["mes"] == m]["total_mov"].sum()), 2) for m in cols_meses}))
+                filas.append(fila_valores(total_txt, {m: monto_sec(sec, m) for m in cols_meses}))
 
-            # Totales calculados mes a mes
-            fila_ing_tot = {"Rubro Contable": "TOTAL INGRESOS BRUTOS", "Sección": "RESUMEN"}
-            fila_cost_tot = {"Rubro Contable": "TOTAL COSTO DE VENTAS", "Sección": "RESUMEN"}
-            fila_bruta = {"Rubro Contable": "(=) UTILIDAD BRUTA EN VENTAS", "Sección": "RESUMEN"}
-            fila_gas_tot = {"Rubro Contable": "TOTAL GASTOS OPERATIVOS", "Sección": "RESUMEN"}
-            fila_op = {"Rubro Contable": "(=) UTILIDAD DE OPERACIÓN", "Sección": "RESUMEN"}
-            fila_isr = {"Rubro Contable": f"(-) PROVISIÓN ISR ({selected_empresa_info[3]})", "Sección": "IMPUESTO"}
-            fila_neta = {"Rubro Contable": "(=) UTILIDAD NETA DEL EJERCICIO", "Sección": "RESULTADO NETO"}
+            ing_m = {m: monto_sec("ING", m) for m in cols_meses}
+            oin_m = {m: monto_sec("OIN", m) for m in cols_meses}
+            cos_m = {m: monto_sec("COS", m) for m in cols_meses}
+            gas_m = {m: monto_sec("GAS", m) for m in cols_meses}
+            oga_m = {m: monto_sec("OGA", m) for m in cols_meses}
+            mar_m = {m: round(ing_m[m] - cos_m[m], 2) for m in cols_meses}
+            ope_m = {m: round(mar_m[m] - gas_m[m], 2) for m in cols_meses}
+            otr_m = {m: round(oin_m[m] - oga_m[m], 2) for m in cols_meses}
+            ant_m = {m: round(ope_m[m] + otr_m[m], 2) for m in cols_meses}
+            isr_m, net_m = {}, {}
+            for m in cols_meses:
+                isr_m[m], net_m[m], _ = calcular_impuesto_renta(regimen_er, ing_m[m] + oin_m[m], ant_m[m])
 
-            for m in cols_meses_keys:
-                sub_m = df_er_raw[df_er_raw['mes'] == m]
-                ing_m = sub_m[sub_m['tipo'] == 'Ingreso']['total_mov'].sum()
-                cost_m = sub_m[(sub_m['tipo'] == 'Gasto') & (sub_m['codigo_cuenta'].str.startswith('5.1.01'))]['total_mov'].sum()
-                gas_m = sub_m[(sub_m['tipo'] == 'Gasto') & (~sub_m['codigo_cuenta'].str.startswith('5.1.01'))]['total_mov'].sum()
+            bloque_sec("INGRESOS OPERACIONALES", "ING", "TOTAL INGRESOS OPERACIONALES (VENTAS Y SERVICIOS)")
+            bloque_sec("COSTO DE VENTAS", "COS", "TOTAL COSTO DE VENTAS")
+            filas.append(fila_valores("UTILIDAD BRUTA (GANANCIA / MARGEN BRUTO EN VENTAS)", mar_m))
+            bloque_sec("GASTOS DE OPERACIÓN", "GAS", "TOTAL GASTOS DE OPERACIÓN")
+            filas.append(fila_valores("UTILIDAD / PÉRDIDA EN OPERACIÓN", ope_m))
+            if (df_er["seccion"].isin(["OIN", "OGA"])).any():
+                bloque_sec("OTROS INGRESOS", "OIN", "TOTAL OTROS INGRESOS")
+                bloque_sec("OTROS GASTOS Y GASTOS FINANCIEROS", "OGA", "TOTAL OTROS GASTOS")
+                filas.append(fila_valores("NETO OTROS INGRESOS Y GASTOS", otr_m))
+            filas.append(fila_valores("UTILIDAD / PÉRDIDA ANTES DE ISR", ant_m))
+            filas.append(fila_valores(f"(-) IMPUESTO SOBRE LA RENTA (ISR) — {regimen_er}", isr_m))
+            filas.append(fila_valores("UTILIDAD / PÉRDIDA NETA DEL EJERCICIO", net_m))
 
-                bruta_m = ing_m - cost_m
-                op_m = bruta_m - gas_m
-                imp_m, net_m, _ = calcular_impuesto_renta(selected_empresa_info[3], ing_m, op_m)
-
-                fila_ing_tot[m] = ing_m
-                fila_cost_tot[m] = cost_m
-                fila_bruta[m] = bruta_m
-                fila_gas_tot[m] = gas_m
-                fila_op[m] = op_m
-                fila_isr[m] = imp_m
-                fila_neta[m] = net_m
-
-            for item in [fila_ing_tot, fila_cost_tot, fila_bruta, fila_gas_tot, fila_op, fila_isr, fila_neta]:
-                item['TOTAL ACUMULADO (Q)'] = sum([item[m] for m in cols_meses_keys])
-                filas_er_matriz.append(item)
-
-            df_er_display = pd.DataFrame(filas_er_matriz)
-            df_er_display.rename(columns=meses_nombres, inplace=True)
+            df_er_display = pd.DataFrame(filas).rename(columns=meses_nombres)
             st.dataframe(df_er_display, use_container_width=True)
-
             er_xls = io.BytesIO()
             df_er_display.to_excel(er_xls, index=False, engine='openpyxl')
             st.download_button("📥 Descargar Estado de Resultados Matricial en Excel (.xlsx)", er_xls.getvalue(), f"Estado_Resultados_Acumulado_{anio_er}.xlsx")
         else:
-            st.info("Sin operaciones registradas en este ejercicio fiscal.")
-    else:
-        cond_er = "d.empresa_id = %s AND SUBSTRING(d.fecha FROM 1 FOR 4) = %s"
-        params_er = [str(selected_emp_id), str(anio_er)]
-        lbl_periodo = f"Año Fiscal Completo {anio_er}"
-        if modo_er == "📅 Mes Específico":
-            mes_er = st.selectbox("Seleccionar Mes:", list(meses_nombres.keys()), format_func=lambda x: f"{x} - {meses_nombres[x]}", key="er_mes_sel")
-            cond_er += " AND SUBSTRING(d.fecha FROM 6 FOR 2) = %s"
-            params_er.append(mes_er)
-            lbl_periodo = f"{meses_nombres[mes_er]} {anio_er}"
+            df_p = df_er[df_er["mes"] == mes_er] if mes_er else df_er
+            lbl_periodo = f"{meses_nombres[mes_er]} {anio_er}" if mes_er else f"Año Fiscal Completo {anio_er}"
+            if df_p.empty:
+                st.info("Sin operaciones registradas en el período.")
+            else:
+                res_er = armar_estado_resultados(df_p, regimen_er)
+                f_ini, f_fin = periodo_fechas(anio_er, mes_er)
+                periodo_txt = f"Período: {f_ini:%d/%m/%Y} al {f_fin:%d/%m/%Y}"
+                c1, c2, c3, c4 = st.columns(4)
+                c1.metric("(+) Ingresos Operacionales", f"Q {res_er['ing']:,.2f}")
+                c2.metric("(=) Margen Bruto en Ventas", f"Q {res_er['margen']:,.2f}")
+                c3.metric(f"(-) ISR ({res_er['tasa_desc']})", f"Q {res_er['isr']:,.2f}")
+                c4.metric("(=) Utilidad / Pérdida Neta", f"Q {res_er['neta']:,.2f}", delta="Utilidad" if res_er['neta'] >= 0 else "Pérdida")
 
-        q_er_p = f"""
-            SELECT d.codigo_cuenta AS "Código", d.nombre_cuenta AS "Cuenta", n.tipo,
-                   SUM(CASE WHEN n.tipo = 'Ingreso' THEN (d.haber - d.debe) ELSE (d.debe - d.haber) END) AS "Monto (Q)"
-            FROM libro_diario d
-            JOIN nomenclatura n ON d.codigo_cuenta = n.codigo AND d.empresa_id = n.empresa_id
-            WHERE {cond_er} AND n.tipo IN ('Ingreso', 'Gasto')
-            GROUP BY d.codigo_cuenta, d.nombre_cuenta, n.tipo
-            ORDER BY d.codigo_cuenta
-        """
-        df_er_p = pd.read_sql_query(q_er_p, conn, params=tuple(params_er))
-        conn.close()
+                st.markdown("---")
+                st.markdown(html_estado_financiero(res_er["lineas"], "ESTADO DE RESULTADOS", selected_empresa_info[1], selected_empresa_info[2], periodo_txt, nivel=4),
+                            unsafe_allow_html=True)
+                df_er_vert = lineas_a_df(res_er["lineas"])
+                with st.expander("📋 Ver como tabla"):
+                    st.dataframe(df_er_vert, use_container_width=True)
 
-        if not df_er_p.empty:
-            tot_i = df_er_p[df_er_p['tipo'] == 'Ingreso']['Monto (Q)'].sum()
-            tot_c = df_er_p[(df_er_p['tipo'] == 'Gasto') & (df_er_p['Código'].str.startswith('5.1.01'))]['Monto (Q)'].sum()
-            tot_g = df_er_p[(df_er_p['tipo'] == 'Gasto') & (~df_er_p['Código'].str.startswith('5.1.01'))]['Monto (Q)'].sum()
-
-            utilidad_bruta = tot_i - tot_c
-            utilidad_op = utilidad_bruta - tot_g
-            impuesto, ganancia_neta, tasa_desc = calcular_impuesto_renta(selected_empresa_info[3], tot_i, utilidad_op)
-
-            c1, c2, c3, c4 = st.columns(4)
-            c1.metric("(+) Ingresos Operacionales", f"Q {tot_i:,.2f}")
-            c2.metric("(=) Utilidad Bruta", f"Q {utilidad_bruta:,.2f}")
-            c3.metric(f"(-) Provisión ISR ({tasa_desc})", f"Q {impuesto:,.2f}")
-            c4.metric("(=) Ganancia Neta Ejercicio", f"Q {ganancia_neta:,.2f}", delta="Ganancia" if ganancia_neta >= 0 else "Pérdida")
-
-            st.markdown("---")
-            filas_verticales = [
-                {"Estructura": "INGRESOS", "Concepto": "Total Ingresos Operacionales", "Monto (Q)": tot_i},
-                {"Estructura": "COSTOS", "Concepto": "(-) Costo de Ventas", "Monto (Q)": tot_c},
-                {"Estructura": "MARGEN", "Concepto": "(=) Utilidad Bruta en Ventas", "Monto (Q)": utilidad_bruta},
-                {"Estructura": "GASTOS", "Concepto": "(-) Gastos de Operación y Administración", "Monto (Q)": tot_g},
-                {"Estructura": "OPERACIÓN", "Concepto": "(=) Utilidad en Operación", "Monto (Q)": utilidad_op},
-                {"Estructura": "IMPUESTOS", "Concepto": f"(-) Provisión ISR ({tasa_desc})", "Monto (Q)": impuesto},
-                {"Estructura": "RESULTADO NETO", "Concepto": "(=) Utilidad Neta del Ejercicio", "Monto (Q)": ganancia_neta}
-            ]
-            df_er_vert = pd.DataFrame(filas_verticales)
-            st.dataframe(df_er_vert, use_container_width=True)
-
-            col_de1, col_de2 = st.columns(2)
-            er_xls2 = io.BytesIO()
-            df_er_vert.to_excel(er_xls2, index=False, engine='openpyxl')
-            col_de1.download_button("📥 Descargar Estado de Resultados en Excel (.xlsx)", er_xls2.getvalue(), f"Estado_Resultados_{lbl_periodo}.xlsx")
-            pdf_er = exportar_reporte_pdf(df_er_vert, f"Estado de Resultados Oficial - {lbl_periodo}", selected_empresa_info[1], selected_empresa_info[2])
-            col_de2.download_button("📄 Descargar Estado de Resultados en PDF", pdf_er, f"Estado_Resultados_{lbl_periodo}.pdf", "application/pdf")
-        else:
-            st.info("Sin operaciones registradas en el período.")
+                opts_er = ui_opciones_impresion("er")
+                cert_er = {"nombre": opts_er["nombre"], "sat": opts_er["sat"]} if opts_er["incluir"] else None
+                col_de1, col_de2 = st.columns(2)
+                er_xls2 = io.BytesIO()
+                df_er_vert.to_excel(er_xls2, index=False, engine='openpyxl')
+                col_de1.download_button("📥 Descargar Estado de Resultados en Excel (.xlsx)", er_xls2.getvalue(), f"Estado_Resultados_{lbl_periodo}.xlsx")
+                pdf_er = exportar_estado_financiero_pdf(res_er["lineas"], "ESTADO DE RESULTADOS", selected_empresa_info[1], selected_empresa_info[2],
+                                                        periodo_txt, opts_er["folio"], cert_er, nivel=4, fecha_cierre=f_fin, tipo_cert="resultados")
+                col_de2.download_button("📄 Descargar Estado de Resultados en PDF", pdf_er, f"Estado_Resultados_{lbl_periodo}.pdf", "application/pdf")
 
 # ==========================================
 # 17. NOMENCLATURA CONTABLE
@@ -3688,32 +4377,74 @@ elif selected_menu == "📉 Estado de Resultados":
 elif selected_menu == "🗂️ Nomenclatura Contable":
     if not selected_emp_id: st.stop()
     st.title(f"🗂️ Nomenclatura Contable — {selected_empresa_info[1]}")
+    st.caption("Estructura: 1 Activo (1.1 Corriente, 1.2 No Corriente) · 2 Pasivo (2.1 Corriente, 2.2 No Corriente) · 3 Patrimonio / Capital · 4 Ingresos · 5 Costos (5.1 Costo de Ventas) · 6 Gastos (6.1 Gastos de Operación)")
     conn = get_db_connection()
     df_nom = pd.read_sql_query("SELECT codigo, nombre, tipo FROM nomenclatura WHERE empresa_id = %s ORDER BY codigo", conn, params=(str(selected_emp_id),))
-    if not df_nom.empty:
-        df_nom = df_nom.rename(columns={
-            'codigo': 'Código',
-            'nombre': 'Nombre de Cuenta',
-            'tipo': 'Tipo'
-        })
     conn.close()
 
     if not df_nom.empty:
-        st.dataframe(df_nom, use_container_width=True)
+        df_nom = df_nom.sort_values("codigo", key=lambda s: s.map(orden_codigo)).reset_index(drop=True)
+        df_nom["Grupo"] = [grupo_cuenta(c_)[0] for c_ in df_nom["codigo"]]
+        df_nom["Subgrupo"] = [grupo_cuenta(c_)[1] for c_ in df_nom["codigo"]]
+        df_nom = df_nom.rename(columns={'codigo': 'Código', 'nombre': 'Nombre de Cuenta', 'tipo': 'Tipo'})
+        st.dataframe(df_nom[["Grupo", "Subgrupo", "Código", "Nombre de Cuenta", "Tipo"]], use_container_width=True)
 
     with st.expander("➕ Crear Nueva Cuenta Contable"):
         with st.form("form_nueva_cta"):
             c1, c2, c3 = st.columns(3)
-            cod_c = c1.text_input("Código (ej: 4.1.01.04)")
+            cod_c = c1.text_input("Código (ej: 6.1.01.06)")
             nom_c = c2.text_input("Nombre de Cuenta")
-            tip_c = c3.selectbox("Clasificación:", ["Activo", "Pasivo", "Capital", "Ingreso", "Gasto"])
+            tip_c = c3.selectbox("Clasificación:", ["Activo", "Pasivo", "Capital", "Ingreso", "Costo", "Gasto"])
             if st.form_submit_button("Guardar Cuenta", type="primary"):
-                if cod_c.strip() and nom_c.strip():
+                cod_n = cod_c.strip()
+                if not cod_n or not nom_c.strip():
+                    st.error("Código y nombre son obligatorios.")
+                elif not re.fullmatch(r"[1-6](\.\d+)+", cod_n):
+                    st.error("El código debe iniciar con 1 a 6 y usar puntos, por ejemplo 6.1.01.06.")
+                elif TIPO_POR_GRUPO.get(cod_n[:1]) != tip_c:
+                    st.error(f"El código {cod_n} pertenece al grupo «{GRUPOS_CUENTA[cod_n[:1]]}»: su clasificación debe ser «{TIPO_POR_GRUPO[cod_n[:1]]}».")
+                else:
                     conn = get_db_connection(); c = conn.cursor()
-                    c.execute("INSERT INTO nomenclatura (empresa_id, codigo, nombre, tipo) VALUES (%s, %s, %s, %s)",
-                              (str(selected_emp_id), cod_c.strip(), nom_c.strip(), tip_c))
-                    conn.commit(); conn.close()
-                    st.success("Cuenta agregada exitosamente."); st.rerun()
+                    c.execute("SELECT 1 FROM nomenclatura WHERE empresa_id = %s AND codigo = %s", (str(selected_emp_id), cod_n))
+                    if c.fetchone():
+                        conn.close()
+                        st.error("Ya existe una cuenta con ese código.")
+                    else:
+                        c.execute("INSERT INTO nomenclatura (empresa_id, codigo, nombre, tipo) VALUES (%s, %s, %s, %s)",
+                                  (str(selected_emp_id), cod_n, nom_c.strip(), tip_c))
+                        conn.commit(); conn.close()
+                        st.success("Cuenta agregada exitosamente."); st.rerun()
+
+    if is_admin:
+        with st.expander("🛠️ Estructura formal: completar cuentas y migrar (Administrador)"):
+            if st.session_state.get("nom_flash"):
+                st.success(st.session_state.pop("nom_flash"))
+            vp = vista_previa_migracion(selected_emp_id)
+            st.markdown(f"- Cuentas antiguas de gasto `5.1.02.xx` por renumerar a `6.1.01.xx`: **{len(vp['cuentas_gasto'])}** ({vp['lineas_gasto']} líneas del Libro Diario)")
+            st.markdown(f"- Compras registradas directamente en `5.1.01.01` (para que el Costo de Ventas quede solo con lo descargado del Kárdex): **{vp['lineas_compras_5101']}** líneas")
+            st.markdown(f"- Cuentas de la estructura formal que faltan: **{len(vp['faltantes'])}**" + (f" ({', '.join(vp['faltantes'])})" if vp['faltantes'] else ""))
+            reclas = st.checkbox("Reclasificar las compras registradas en 5.1.01.01 hacia 6.1.01.05 «Compras Directas a Gasto»", value=True, key="nom_reclas")
+            ca, cb = st.columns(2)
+            if ca.button("➕ Solo completar cuentas faltantes", key="nom_btn_completar"):
+                try:
+                    n_nuevas = completar_nomenclatura(selected_emp_id)
+                    st.session_state["nom_flash"] = f"✅ Se agregaron {n_nuevas} cuenta(s) de la estructura formal."
+                    st.rerun()
+                except Exception as err:
+                    st.error(f"❌ No se pudo completar la nomenclatura: {err}")
+            confirmar = st.checkbox("Entiendo que la migración modifica códigos en nomenclatura, Libro Diario y facturas, y ya tengo respaldo de la base de datos.", key="nom_confirmar")
+            if cb.button("🔄 Migrar a la estructura formal", type="primary", key="nom_btn_migrar"):
+                if not confirmar:
+                    st.error("Marca la casilla de confirmación antes de migrar.")
+                else:
+                    try:
+                        r_m = migrar_nomenclatura(selected_emp_id, reclasificar_compras=reclas)
+                        st.session_state["nom_flash"] = (f"✅ Migración lista: {len(r_m['renumeradas'])} cuenta(s) renumerada(s), {r_m['lineas_diario']} línea(s) del Libro Diario, "
+                                                         f"{r_m['facturas']} factura(s), {r_m['compras_reclasificadas']} compra(s) reclasificada(s), {r_m['cuentas_nuevas']} cuenta(s) nueva(s)."
+                                                         + (f" Omitidas: {', '.join(r_m['omitidas'])}." if r_m['omitidas'] else ""))
+                        st.rerun()
+                    except Exception as err:
+                        st.error(f"❌ La migración no se aplicó (no se modificó nada): {err}")
 
 # ==========================================
 # 18. CONTROL DE USUARIOS (ADMIN) — CON EDICIÓN Y ASIGNACIÓN DE EMPRESAS
