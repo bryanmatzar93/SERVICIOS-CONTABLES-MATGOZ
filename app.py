@@ -1,14 +1,18 @@
 import streamlit as st
 import pandas as pd
 import psycopg2
+from sqlalchemy import create_engine
 import hashlib
 import hmac
 import io
 import re
+import time
 import uuid
 import xml.etree.ElementTree as ET
 from xml.sax.saxutils import escape as _xml_escape
 from datetime import datetime, date, timedelta, timezone
+import html as _html
+import calendar as _calendar
 
 try:
     from pypdf import PdfReader
@@ -43,14 +47,26 @@ st.markdown("""
 """, unsafe_allow_html=True)
 
 # ==========================================
-# CONEXIÓN A SUPABASE (POSTGRESQL)
+# CONEXIÓN A SUPABASE (POSTGRESQL) CON POOL DE CONEXIONES
 # ==========================================
-def get_db_connection():
+@st.cache_resource
+def get_engine():
     db_url = st.secrets.get("DATABASE_URL")
     if not db_url:
         st.error("No se encontró la variable DATABASE_URL en los Secrets de Streamlit.")
         st.stop()
-    return psycopg2.connect(db_url)
+    if db_url.startswith("postgres://"):
+        db_url = db_url.replace("postgres://", "postgresql://", 1)
+    return create_engine(
+        db_url,
+        pool_size=3,
+        max_overflow=2,
+        pool_pre_ping=True,
+        pool_recycle=300
+    )
+
+def get_db_connection():
+    return get_engine().raw_connection()
 
 _PBKDF2_ITER = 200_000
 
@@ -148,6 +164,7 @@ def seccion_er(codigo, tipo):
         return "COS"
     return "OGA" if cod.startswith("6.2") else "GAS"
 
+@st.cache_data(ttl=600, show_spinner=False)
 def sembrar_nomenclatura_inicial(empresa_id):
     conn = get_db_connection()
     c = conn.cursor()
@@ -158,6 +175,7 @@ def sembrar_nomenclatura_inicial(empresa_id):
                       (str(empresa_id), cod, nom, t))
         conn.commit()
     conn.close()
+    return True
 
 def completar_nomenclatura(empresa_id):
     """Agrega solo las cuentas de la estructura formal que la empresa aún no tiene. Devuelve cuántas agregó."""
@@ -171,6 +189,7 @@ def completar_nomenclatura(empresa_id):
             c.execute("INSERT INTO nomenclatura (empresa_id, codigo, nombre, tipo) VALUES (%s, %s, %s, %s)", (str(empresa_id), cod, nom, t))
         conn.commit()
         conn.close()
+        st.cache_data.clear()
         return len(nuevas)
     except Exception:
         try:
@@ -246,6 +265,7 @@ def migrar_nomenclatura(empresa_id, reclasificar_compras=True):
                 res["cuentas_nuevas"] += 1
         conn.commit()
         conn.close()
+        st.cache_data.clear()
         return res
     except Exception:
         try:
@@ -386,7 +406,6 @@ def _limpiar_nombre(val):
     val = val.strip(" :-\t")
     if not val or re.fullmatch(r"[\d\-\sKk/]+", val):
         return ""
-    # una firma electrónica, un UUID o una cadena hex/base64 larga NO es un nombre
     if " " not in val and len(val) >= 28 and re.fullmatch(r"[A-Za-z0-9+/=_\-]+", val):
         return ""
     return val
@@ -451,7 +470,6 @@ def _parse_texto_dte(texto):
     if re.search(r"Peque[ñn]o\s+Contribuyente|no\s+genera\s+derecho\s+a\s+cr[eé]dito\s+fiscal", texto, re.I):
         datos["es_pequeno"] = True
 
-    # Número de autorización (UUID): se guarda aparte; NO es el número de factura
     m = re.search(r"Autorizaci[oó]n[\s:\.\-]*(?:N[uú]mero\s*)?(" + _UUID + ")", texto, re.I) or re.search("(" + _UUID + ")", texto)
     if m:
         datos["numero_autorizacion"] = m.group(1).upper()
@@ -460,15 +478,12 @@ def _parse_texto_dte(texto):
     if m:
         datos["serie"] = m.group(1).upper()
 
-    # Número de Factura = Número de DTE
     datos["numero_dte"] = _numero_dte(texto, datos["serie"])
     datos["numero_dte_corto"] = datos["numero_dte"]
 
-    # Fecha de emisión (primero junto a la etiqueta; si no, la primera fecha del documento)
     fecha_txt = _linea_tras_etiqueta(texto, r"Fecha(?:\s+y\s+hora)?\s+de\s+emisi[oó]n")
     datos["fecha"] = _parse_fecha(fecha_txt) or _parse_fecha(texto)
 
-    # NITs
     m = re.search(r"N\.?\s*I\.?\s*T\.?\s*(?:del\s+)?Emisor[\s:\.\-]*([0-9]+-?[0-9Kk]?)", texto, re.I)
     if m:
         datos["emisor_nit"] = _limpiar_nit(m.group(1))
@@ -476,7 +491,6 @@ def _parse_texto_dte(texto):
     if m:
         datos["receptor_nit"] = _limpiar_nit(m.group(1))
 
-    # Nombres
     for et in (r"Nombre\s+(?:del\s+)?Emisor", r"Raz[oó]n\s+Social\s+(?:del\s+)?Emisor", r"\bEmisor\b"):
         val = _limpiar_nombre(_linea_tras_etiqueta(texto, et))
         if val:
@@ -493,7 +507,7 @@ def _parse_texto_dte(texto):
     datos["total"] = _extraer_total(texto)
     datos["firma_electronica"] = _extraer_firma(texto)
     if datos["numero_dte"] and datos["numero_dte"] in (datos["firma_electronica"], datos["numero_autorizacion"]):
-        datos["numero_dte"] = ""                             # nunca usar la firma ni el UUID como número de factura
+        datos["numero_dte"] = ""
     if datos["firma_electronica"] and datos["firma_electronica"] == datos["numero_autorizacion"]:
         datos["firma_electronica"] = ""
     datos["numero_dte_corto"] = datos["numero_dte"]
@@ -612,7 +626,7 @@ def extraer_datos_dte_sat(archivo):
     return extraer_datos_dte_bytes(data, getattr(archivo, "name", ""))
 # ---- END HELPERS DTE ----
 
-extraer_datos_pdf_fel = extraer_datos_dte_sat   # nombre alternativo
+extraer_datos_pdf_fel = extraer_datos_dte_sat
 
 @st.cache_data(show_spinner=False)
 def extraer_cache(data, nombre):
@@ -639,38 +653,28 @@ def cargar_dte_ui(titulo, key):
                     st.text_area("Texto leído del PDF", pre["texto"][:5000], height=220, key=f"diag_{key}_{sig}")
     return pre, sig
 
+@st.cache_data(ttl=120, show_spinner=False)
 def leer_productos():
     cols = ["id", "codigo", "descripcion", "existencia", "costo_promedio"]
-    conn = None
     try:
-        conn = get_db_connection()
-        df = pd.read_sql_query("SELECT id, codigo, descripcion, existencia, costo_promedio FROM productos ORDER BY codigo ASC", conn)
-        conn.close()
-        return df
+        return pd.read_sql_query(
+            "SELECT id, codigo, descripcion, existencia, costo_promedio FROM productos ORDER BY codigo ASC",
+            get_engine()
+        )
     except Exception:
-        try:
-            if conn:
-                conn.close()
-        except Exception:
-            pass
         return pd.DataFrame(columns=cols)
 
+@st.cache_data(ttl=300, show_spinner=False)
 def cargar_terceros(tipos):
     """Lee clientes/proveedores del directorio (terceros_corporativos y, si existe, terceros_corp)."""
     frames = []
+    engine = get_engine()
     for tabla in ("terceros_corporativos", "terceros_corp"):
-        conn = None
         try:
-            conn = get_db_connection()
-            df = pd.read_sql_query(f"SELECT nit, nombre FROM {tabla} WHERE tipo = ANY(%s)", conn, params=(list(tipos),))
-            conn.close()
+            df = pd.read_sql_query(f"SELECT nit, nombre FROM {tabla} WHERE tipo = ANY(%s)", engine, params=(list(tipos),))
             frames.append(df)
         except Exception:
-            try:
-                if conn:
-                    conn.close()
-            except Exception:
-                pass
+            pass
     if not frames:
         return pd.DataFrame(columns=["nit", "nombre"])
     df = pd.concat(frames, ignore_index=True)
@@ -681,21 +685,14 @@ def cargar_terceros(tipos):
 def listar_proveedores(empresa_id):
     """Proveedores del directorio + proveedores que ya tienen facturas de compra en la empresa."""
     base = cargar_terceros(("PROVEEDOR", "AMBOS"))
-    conn = None
     try:
-        conn = get_db_connection()
         df_f = pd.read_sql_query(
             "SELECT DISTINCT tercero_nit AS nit, tercero_nombre AS nombre FROM facturas WHERE empresa_id = %s AND tipo = 'COMPRA'",
-            conn, params=(str(empresa_id),))
-        conn.close()
+            get_engine(), params=(str(empresa_id),))
         df_f["nit"] = df_f["nit"].astype(str).str.strip().str.upper()
         base = pd.concat([base, df_f], ignore_index=True)
     except Exception:
-        try:
-            if conn:
-                conn.close()
-        except Exception:
-            pass
+        pass
     if base.empty:
         return pd.DataFrame(columns=["nit", "nombre"])
     base["nit_key"] = base["nit"].apply(_limpiar_nit)
@@ -792,7 +789,6 @@ def init_db():
             except Exception:
                 pass
             st.session_state[flag] = False
-    # Columnas realmente disponibles (los INSERT solo usan columnas que existen)
     for clave, tabla in (("fact_cols", "facturas"), ("items_cols", "factura_items")):
         try:
             cur = conn.cursor()
@@ -811,7 +807,7 @@ def init_db():
         pass
     st.session_state["_db_ok"] = True
 
-asegurar_esquema = init_db   # nombre anterior (compatibilidad)
+asegurar_esquema = init_db
 
 def agregar_columnas_extra(cols, vals, extras):
     """Agrega al INSERT solo las columnas opcionales que existen realmente en la tabla facturas."""
@@ -875,6 +871,7 @@ def crear_producto_db(empresa_id, codigo, descripcion, precio_venta=0.0):
             campos.append("created_at"); valores.append(datetime.now().isoformat())
         c.execute(f"INSERT INTO productos ({', '.join(campos)}) VALUES ({', '.join(['%s'] * len(campos))})", tuple(valores))
         conn.commit(); conn.close()
+        st.cache_data.clear()
         return pid, None
     except Exception as e:
         try:
@@ -1037,38 +1034,22 @@ def registrar_costo_venta(c, empresa_id, fecha, num, cli, costo_total, now_str):
     return p_no
 
 def leer_factura(factura_id, empresa_id):
-    conn = None
     try:
-        conn = get_db_connection()
-        df = pd.read_sql_query("SELECT * FROM facturas WHERE id = %s AND empresa_id = %s", conn, params=(factura_id, str(empresa_id)))
-        conn.close()
+        df = pd.read_sql_query("SELECT * FROM facturas WHERE id = %s AND empresa_id = %s", get_engine(), params=(factura_id, str(empresa_id)))
         return df.iloc[0] if not df.empty else None
     except Exception:
-        try:
-            if conn:
-                conn.close()
-        except Exception:
-            pass
         return None
 
 def leer_items_factura(factura_id, empresa_id):
     cols = ["id", "producto_id", "descripcion", "cantidad", "costo_total"]
-    conn = None
     try:
-        conn = get_db_connection()
         df = pd.read_sql_query(
             "SELECT id, producto_id, descripcion, cantidad, costo_total FROM factura_items WHERE factura_id = %s AND empresa_id = %s ORDER BY created_at",
-            conn, params=(factura_id, str(empresa_id)))
-        conn.close()
+            get_engine(), params=(factura_id, str(empresa_id)))
         for k in ("cantidad", "costo_total"):
             df[k] = pd.to_numeric(df[k], errors="coerce").fillna(0.0)
         return df
     except Exception:
-        try:
-            if conn:
-                conn.close()
-        except Exception:
-            pass
         return pd.DataFrame(columns=cols)
 
 def ui_lineas_kardex(pfx, key_lineas, key_nonce, key_sel, productos_bd, empresa_id, modo="compra"):
@@ -1270,6 +1251,7 @@ def panel_detalle_factura(factura_id, pfx, empresa_id):
                 registrar_costo_venta(c, empresa_id, fecha_f, num_f, ter_f, costo_total, now_k)
             conn.commit()
             conn.close()
+            st.cache_data.clear()
             st.session_state[f"{pfx}_lineas"] = []
             st.session_state[f"{pfx}_nonce"] = st.session_state.get(f"{pfx}_nonce", 0) + 1
             st.session_state.pop(f"{pfx}_psel", None)
@@ -1346,12 +1328,6 @@ def _anchos_columnas(columnas, total):
     return [anchos[col] for col in columnas]
 
 def exportar_libros_pdf(libros, empresa_nom, empresa_nit, resolucion_sat, folio_inicio=1, anio=None, mes=None):
-    """PDF de libros contables por mes.
-    - libros: lista de {"titulo": str, "df": DataFrame con columna 'Fecha'}. Con 2 libros (Compras y Ventas de un
-      Pequeño Contribuyente) se imprimen en el mismo PDF, mes a mes, con una sola correlatividad de folios.
-    - mes: '01'..'12' o None (todos los meses con movimiento). Cada mes/libro inicia en página nueva.
-    - Si un libro abarca más de una página: al pie de cada página una fila 'VAN' con el acumulado y, al inicio de la
-      siguiente (bajo los encabezados), una fila 'VIENEN' con el mismo acumulado. La última página lleva 'TOTAL'."""
     FUENTE, FUENTE_B, TAM, LEAD = "Helvetica", "Helvetica-Bold", 6.5, 7.6
     ROW_H, HDR_H, ANCHO = 19.0, 22.0, 718.0
     PAG_W, PAG_H = landscape(letter)
@@ -1396,7 +1372,7 @@ def exportar_libros_pdf(libros, empresa_nom, empresa_nit, resolucion_sat, folio_
                 Spacer(1, 8)]
 
     alto_bloque = sum(f.wrap(ANCHO, 1000)[1] for f in bloque("Libro", "01"))
-    S = max(int((alto_util - alto_bloque - HDR_H - 12) // ROW_H), 5)      # filas por página (datos + VAN/VIENEN/TOTAL)
+    S = max(int((alto_util - alto_bloque - HDR_H - 12) // ROW_H), 5)
 
     def celda(val, ancho, es_money, negrita=False, alin=0):
         if es_money and isinstance(val, (int, float)):
@@ -1407,7 +1383,6 @@ def exportar_libros_pdf(libros, empresa_nom, empresa_nit, resolucion_sat, folio_
         return Paragraph("<br/>".join(esc(x) for x in lineas), est_celda(alin, negrita))
 
     def tabla_pagina(columnas, anchos, money, filas, vienen, abajo):
-        """abajo = (etiqueta, acumulados) con etiqueta 'VAN' o 'TOTAL'; vienen = acumulados o None."""
         idx_lbl = max(columnas.index(money[0]) - 1, 0) if money else 0
         data = [[Paragraph("<br/>".join(esc(x) for x in _lineas_ajustadas(col, anchos[j] - 4, FUENTE_B, TAM, 2)), est_celda(1, True))
                  for j, col in enumerate(columnas)]]
@@ -1503,30 +1478,24 @@ def exportar_libros_pdf(libros, empresa_nom, empresa_nit, resolucion_sat, folio_
 
 def df_libro_compras(empresa_id):
     col_idp = ', COALESCE(idp, 0) AS "IDP (Q)"' if st.session_state.get("schema_idp") else ""
-    conn = get_db_connection()
-    df = pd.read_sql_query(f"""
+    return pd.read_sql_query(f"""
         SELECT fecha AS "Fecha", serie AS "Serie", numero_factura AS "No. Factura",
                tercero_nit AS "NIT Proveedor", tercero_nombre AS "Proveedor",
                subtotal AS "Base Imponible (Q)", iva AS "Crédito Fiscal (Q)"{col_idp},
                monto_ret_isr AS "Ret. ISR (Q)", total AS "Total (Q)"
         FROM facturas WHERE empresa_id = %s AND tipo = 'COMPRA'
         ORDER BY fecha ASC
-    """, conn, params=(str(empresa_id),))
-    conn.close()
-    return df
+    """, get_engine(), params=(str(empresa_id),))
 
 def df_libro_ventas(empresa_id):
-    conn = get_db_connection()
-    df = pd.read_sql_query("""
+    return pd.read_sql_query("""
         SELECT fecha AS "Fecha", serie AS "Serie", numero_factura AS "No. DTE",
                tercero_nit AS "NIT Cliente", tercero_nombre AS "Cliente",
                subtotal AS "Base Imponible (Q)", iva AS "Débito Fiscal (Q)",
                monto_ret_isr AS "Ret. ISR Soportada (Q)", total AS "Total (Q)"
         FROM facturas WHERE empresa_id = %s AND tipo = 'VENTA'
         ORDER BY fecha ASC
-    """, conn, params=(str(empresa_id),))
-    conn.close()
-    return df
+    """, get_engine(), params=(str(empresa_id),))
 
 def ui_imprimir_libro(tipo, df_actual, empresa_id, info_empresa):
     """Controles de impresión del libro: año, mes, folio inicial, resolución y, si es Pequeño Contribuyente, PDF unificado."""
@@ -1563,11 +1532,7 @@ def ui_imprimir_libro(tipo, df_actual, empresa_id, info_empresa):
 
 # ==========================================
 # ESTADOS FINANCIEROS EN FORMATO FORMAL (pantalla y PDF)
-# Títulos centrados y subrayados, grupos con subtotal, tres columnas de monto, certificación y firmas.
 # ==========================================
-import html as _html
-import calendar as _calendar
-
 MESES_ES = {1: "enero", 2: "febrero", 3: "marzo", 4: "abril", 5: "mayo", 6: "junio", 7: "julio",
             8: "agosto", 9: "septiembre", 10: "octubre", 11: "noviembre", 12: "diciembre"}
 _UNID = ["cero", "uno", "dos", "tres", "cuatro", "cinco", "seis", "siete", "ocho", "nueve", "diez", "once", "doce", "trece",
@@ -1621,7 +1586,6 @@ def periodo_fechas(anio, mes=None):
     return date(anio, 1, 1), date(anio, 12, 31)
 
 def _lineas_seccion(df_sec, con_grupos=True, marca=""):
-    """Líneas de una sección (cuentas con su monto; por grupo de 3er nivel con subtotal). df_sec: codigo, cuenta, total_mov."""
     if df_sec is None or len(df_sec) == 0:
         return [], 0.0
     g = df_sec.groupby(["codigo", "cuenta"], as_index=False)["total_mov"].sum()
@@ -1639,13 +1603,10 @@ def _lineas_seccion(df_sec, con_grupos=True, marca=""):
         lineas.append({"tipo": "grupo", "texto": NOMBRE_GRUPO_N3.get(pref, f"Cuentas {pref}"), "marca": marca})
         for cta, m in cuentas:
             lineas.append({"tipo": "cuenta", "texto": cta, "c1": m})
-        lineas[-1]["c2"] = round(sum(x[1] for x in cuentas), 2)       # subtotal del grupo en la última cuenta
+        lineas[-1]["c2"] = round(sum(x[1] for x in cuentas), 2)
     return lineas, total
 
 def armar_estado_resultados(df_p, regimen):
-    """Estado de Resultados formal. df_p: codigo, cuenta, seccion, total_mov.
-    Ingresos operacionales - Costo de ventas = Utilidad bruta; - Gastos de operación = Utilidad de operación;
-    +/- Otros ingresos y gastos = Utilidad antes de ISR; - ISR = Utilidad neta."""
     def sec(s):
         return df_p[df_p["seccion"] == s]
     ls_ing, ing = _lineas_seccion(sec("ING"), True, "(+)")
@@ -1685,7 +1646,6 @@ def armar_estado_resultados(df_p, regimen):
             "otros_neto": otros_neto, "antes_isr": antes_isr, "isr": impuesto, "neta": neta, "tasa_desc": tasa_desc, "lineas": L}
 
 def armar_balance_situacion(activos, pasivos, capital, m_imp, ganancia, tasa_txt):
-    """Balance de Situación formal: Activo (corriente / no corriente), Pasivo (corriente / no corriente), Patrimonio."""
     def prep(df):
         return pd.DataFrame({"codigo": [str(x) for x in df["codigo"]], "cuenta": list(df["nombre"]),
                              "total_mov": [float(x) for x in df["Saldo"]]})
@@ -1728,7 +1688,6 @@ def armar_balance_situacion(activos, pasivos, capital, m_imp, ganancia, tasa_txt
     return {"lineas": L, "activo": ta, "pasivo": tp, "patrimonio": tpt}
 
 def lineas_a_df(lineas):
-    """Tabla plana (Excel / vista de tabla) del estado financiero."""
     filas = []
     for l in lineas:
         t = l.get("tipo")
@@ -1740,7 +1699,6 @@ def lineas_a_df(lineas):
     return pd.DataFrame(filas)
 
 def html_estado_financiero(lineas, titulo, empresa_nom, empresa_nit, periodo_txt, nivel=None):
-    """Vista en pantalla del estado financiero con el mismo formato del PDF."""
     e = _html.escape
     celda = "padding:2px 6px;text-align:right;white-space:nowrap;"
     filas = []
@@ -1780,8 +1738,6 @@ def html_estado_financiero(lineas, titulo, empresa_nom, empresa_nit, periodo_txt
 
 def exportar_estado_financiero_pdf(lineas, titulo, empresa_nom, empresa_nit, periodo_txt, folio_inicio=1, certificacion=None,
                                    nivel=None, fecha_cierre=None, tipo_cert="resultados"):
-    """PDF del estado financiero en formato formal, con 'Folio # N' arriba a la derecha y, opcionalmente,
-    certificación del Perito Contador con firmas de Contador y Representante Legal."""
     esc = _xml_escape
     PAG_W, PAG_H = letter
     base = getSampleStyleSheet()["Normal"]
@@ -1865,7 +1821,6 @@ def exportar_estado_financiero_pdf(lineas, titulo, empresa_nom, empresa_nit, per
     return buffer
 
 def ui_opciones_impresion(pfx):
-    """Folio inicial y datos de la certificación del Perito Contador para el PDF."""
     with st.expander("🖨️ Opciones de impresión del PDF (folio y certificación)"):
         a1, a2 = st.columns(2)
         folio = a1.number_input("Folio inicial", min_value=1, value=1, key=f"{pfx}_folio")
@@ -2044,10 +1999,14 @@ if not st.session_state.user:
     st.stop()
 
 def refrescar_usuario_sesion():
-    """Sincroniza rol, estado y empresas asignadas desde la BD en cada recarga (los cambios del admin aplican sin volver a entrar)."""
+    """Sincroniza rol, estado y empresas asignadas desde la BD como máximo una vez por minuto."""
     u = st.session_state.get("user")
     if not u:
         return
+    ahora = time.time()
+    if ahora - st.session_state.get("_last_user_check", 0) < 60:
+        return
+    st.session_state["_last_user_check"] = ahora
     try:
         conn = get_db_connection()
         c = conn.cursor()
@@ -2068,21 +2027,23 @@ init_db()
 curr_u = st.session_state.user
 is_admin = curr_u["role"] == "admin"
 
-# ==========================================
-# SIDEBAR
-# ==========================================
-conn = get_db_connection()
-c = conn.cursor()
-if is_admin or curr_u["assigned_empresas"] == "all":
-    c.execute("SELECT id, nombre, nit, regimen_isr FROM empresas ORDER BY nombre")
-else:
-    ids = [x.strip() for x in (curr_u["assigned_empresas"] or "").split(",") if x.strip()]
-    if ids:
-        c.execute("SELECT id, nombre, nit, regimen_isr FROM empresas WHERE id = ANY(%s) ORDER BY nombre", (ids,))
+@st.cache_data(ttl=180, show_spinner=False)
+def obtener_empresas_usuario(is_admin_flag, assigned_str):
+    conn = get_db_connection()
+    c = conn.cursor()
+    if is_admin_flag or assigned_str == "all":
+        c.execute("SELECT id, nombre, nit, regimen_isr FROM empresas ORDER BY nombre")
     else:
-        c.execute("SELECT id, nombre, nit, regimen_isr FROM empresas WHERE 1=0")
-empresas_list = c.fetchall()
-conn.close()
+        ids = [x.strip() for x in (assigned_str or "").split(",") if x.strip()]
+        if ids:
+            c.execute("SELECT id, nombre, nit, regimen_isr FROM empresas WHERE id = ANY(%s) ORDER BY nombre", (ids,))
+        else:
+            c.execute("SELECT id, nombre, nit, regimen_isr FROM empresas WHERE 1=0")
+    res = c.fetchall()
+    conn.close()
+    return res
+
+empresas_list = obtener_empresas_usuario(is_admin, curr_u["assigned_empresas"])
 
 with st.sidebar:
     st.markdown("### 💼 Matgoz ERP")
@@ -2138,9 +2099,7 @@ if selected_menu == "📊 Resumen General":
     st.title(f"📊 Panel Principal: {selected_empresa_info[1]}")
     st.caption(f"NIT: {selected_empresa_info[2]} | Régimen Fiscal: {selected_empresa_info[3]}")
 
-    conn = get_db_connection()
-    df_f = pd.read_sql_query("SELECT tipo, total, saldo_pendiente, estado_pago FROM facturas WHERE empresa_id = %s", conn, params=(str(selected_emp_id),))
-    conn.close()
+    df_f = pd.read_sql_query("SELECT tipo, total, saldo_pendiente, estado_pago FROM facturas WHERE empresa_id = %s", get_engine(), params=(str(selected_emp_id),))
 
     c1, c2, c3, c4 = st.columns(4)
     c1.metric("🛒 Compras Acumuladas", f"Q {df_f[df_f['tipo']=='COMPRA']['total'].sum() if not df_f.empty else 0:,.2f}")
@@ -2166,23 +2125,22 @@ elif selected_menu in ["🛒 Factura de Compras", "🛒 Compras y Gastos"]:
     if "c_line_nonce" not in st.session_state:
         st.session_state.c_line_nonce = 0
 
+    engine = get_engine()
+    cuentas_gasto = pd.read_sql_query("SELECT codigo, nombre FROM nomenclatura WHERE empresa_id = %s AND (tipo = 'Gasto' OR tipo = 'Activo') ORDER BY codigo", engine, params=(str(selected_emp_id),))
+    cuentas_pasivo_pago = pd.read_sql_query("SELECT codigo, nombre FROM nomenclatura WHERE empresa_id = %s AND (tipo = 'Pasivo' OR tipo = 'Activo') ORDER BY codigo", engine, params=(str(selected_emp_id),))
+
+    opciones_debe = [f"{r['codigo']} - {r['nombre']}" for _, r in cuentas_gasto.iterrows()]
+    opciones_haber = [f"{r['codigo']} - {r['nombre']}" for _, r in cuentas_pasivo_pago.iterrows()]
+    lista_cuentas_debe = opciones_debe if opciones_debe else ["6.1.01.99 - Gastos Generales"]
+
     t_fc_reg, t_fc_hist = st.tabs(["➕ Registrar Compra / Gasto", "📋 Historial de Compras"])
 
     with t_fc_reg:
         if st.session_state.get("c_flash"):
             st.success(st.session_state.pop("c_flash"))
-        conn = get_db_connection()
-        cuentas_gasto = pd.read_sql_query("SELECT codigo, nombre FROM nomenclatura WHERE empresa_id = %s AND (tipo = 'Gasto' OR tipo = 'Activo') ORDER BY codigo", conn, params=(str(selected_emp_id),))
-        cuentas_pasivo_pago = pd.read_sql_query("SELECT codigo, nombre FROM nomenclatura WHERE empresa_id = %s AND (tipo = 'Pasivo' OR tipo = 'Activo') ORDER BY codigo", conn, params=(str(selected_emp_id),))
-        conn.close()
         productos_bd = leer_productos()
         prov_corp = cargar_terceros(("PROVEEDOR", "AMBOS"))
 
-        opciones_debe = [f"{r['codigo']} - {r['nombre']}" for _, r in cuentas_gasto.iterrows()]
-        opciones_haber = [f"{r['codigo']} - {r['nombre']}" for _, r in cuentas_pasivo_pago.iterrows()]
-        lista_cuentas_debe = opciones_debe if opciones_debe else ["6.1.01.99 - Gastos Generales"]
-
-        # Selector de modalidad: Documento Fiscal (PDF/Manual) o No Fiscal (Vales/Recibos)
         tipo_doc = st.radio("Tipo de Documento:", ["📄 Factura DTE / Fiscal SAT", "🧾 Documento No Fiscal (Vale / Recibo)"], horizontal=True, key="c_tipodoc")
         es_no_fiscal = "No Fiscal" in tipo_doc
 
@@ -2193,7 +2151,6 @@ elif selected_menu in ["🛒 Factura de Compras", "🛒 Compras y Gastos"]:
             if modo_ingreso == "📄 Carga desde PDF (FEL SAT)":
                 pre_datos, sig_c = cargar_dte_ui("Sube el PDF o XML emitido por SAT (FEL)", "pdf_compra_fel")
 
-        # La clave dinámica fuerza a Streamlit a rellenar los campos con los datos del archivo cargado
         base = f"{st.session_state.c_nonce}_{sig_c}"
 
         with st.expander("➕ Formulario de Registro de Compra / Gasto", expanded=True):
@@ -2226,7 +2183,6 @@ elif selected_menu in ["🛒 Factura de Compras", "🛒 Compras y Gastos"]:
             prov_nombre = c4.text_input("Nombre o Razón Social del Proveedor *", value=val_nom, key=f"fc_prv_{base}_{psig}")
             prov_nit = c5.text_input("NIT del Proveedor *", value=val_nit, key=f"fc_nit_{base}_{psig}")
 
-            # SELECTOR OBLIGATORIO: BIEN O SERVICIO
             st.markdown("---")
             tipo_adquisicion = st.radio("Tipo de Adquisición Contable:", ["🛍️ Bien (Mercadería / Activo Fijo)", "🛠️ Servicio"], horizontal=True, key="fc_tipoadq")
 
@@ -2254,16 +2210,15 @@ elif selected_menu in ["🛒 Factura de Compras", "🛒 Compras y Gastos"]:
 
             c6, c7 = st.columns(2)
             if es_inventario:
-                cod_d_def = "1.1.04.01"                      # mercadería: entra al Inventario (el costo de ventas sale del Kárdex)
+                cod_d_def = "1.1.04.01"
             elif tipo_adquisicion.startswith("🛍️"):
-                cod_d_def = "1.2.01.01"                      # bien de uso operativo
+                cod_d_def = "1.2.01.01"
             else:
                 cod_d_def = "6.1.01.99" if any("6.1.01.99" in x for x in lista_cuentas_debe) else "5.1.02.99"
             idx_def_debe = next((i for i, x in enumerate(lista_cuentas_debe) if cod_d_def in x), 0)
             cuenta_debe = c6.selectbox("Cuenta de Cargo / DEBE *", lista_cuentas_debe, index=idx_def_debe, key=f"fc_cdebe_{cod_d_def}")
             cuenta_haber = c7.selectbox("Cuenta de Abono / HABER *", opciones_haber if opciones_haber else ["2.1.01.01 - Proveedores / Cuentas por Pagar"], index=idx_h, key=f"fc_chaber_{cod_h_def}")
 
-            # Ingreso del Total Facturado
             total_ingresado = st.number_input("Total Facturado Q *", min_value=0.0, step=50.0, format="%.2f", value=float(pre_datos.get("total", 0.0) or 0.0), key=f"fc_tot_{base}")
             total_ingresado = float(total_ingresado)
 
@@ -2271,7 +2226,6 @@ elif selected_menu in ["🛒 Factura de Compras", "🛒 Compras y Gastos"]:
             if not es_no_fiscal:
                 es_pequeno_prov = st.checkbox("¿Proveedor es Pequeño Contribuyente? (Sin Crédito Fiscal IVA)", value=bool(pre_datos.get("es_pequeno", False)), key=f"fc_peq_{base}")
 
-            # ---- IDP (Impuesto a la Distribución de Petróleo) ----
             monto_idp = 0.0
             cuenta_idp = cuenta_debe
             if not es_no_fiscal:
@@ -2293,7 +2247,6 @@ elif selected_menu in ["🛒 Factura de Compras", "🛒 Compras y Gastos"]:
                         st.error("El IDP no puede ser igual o mayor al total facturado.")
                         monto_idp = 0.0
 
-            # ---- Desglose de impuestos ----
             base_con_iva = max(total_ingresado - monto_idp, 0.0)
             if es_no_fiscal or es_pequeno_prov:
                 subtotal = round(base_con_iva, 2)
@@ -2301,13 +2254,12 @@ elif selected_menu in ["🛒 Factura de Compras", "🛒 Compras y Gastos"]:
             else:
                 iva_doc = pre_datos.get("iva_doc")
                 if iva_doc is not None and abs(total_ingresado - float(pre_datos.get("total", 0.0) or 0.0)) < 0.01:
-                    iva = round(float(iva_doc), 2)          # IVA real tomado del XML de la SAT
+                    iva = round(float(iva_doc), 2)
                     subtotal = round(base_con_iva - iva, 2)
                 else:
                     subtotal = round(base_con_iva / 1.12, 2)
                     iva = round(base_con_iva - subtotal, 2)
 
-            # ---- Resumen de líneas de inventario (reparto del costo) ----
             costos_lineas = []
             prorratear_ok = True
             idp_a_inventario = bool(es_inventario and monto_idp > 0 and str(cuenta_idp).startswith("1.1.04"))
@@ -2352,7 +2304,6 @@ elif selected_menu in ["🛒 Factura de Compras", "🛒 Compras y Gastos"]:
                 txt_idp = f" | IDP: Q{monto_idp:,.2f}" if monto_idp > 0 else ""
                 st.info(f"Subtotal: Q{subtotal:,.2f} | IVA: Q{iva:,.2f}{txt_idp} | **Total:** Q{total_ingresado:,.2f} | Ret. ISR: Q{m_isr:,.2f} | Ret. IVA: Q{m_iva:,.2f} | **Líquido a Pagar:** Q{liq:,.2f}")
 
-            # Vista previa del asiento
             asiento_prev = [{"Cuenta": cuenta_debe, "DEBE": f"Q {subtotal:,.2f}", "HABER": "Q 0.00"}]
             if iva > 0:
                 asiento_prev.append({"Cuenta": "1.1.03.01 - IVA por Cobrar (Crédito Fiscal)", "DEBE": f"Q {iva:,.2f}", "HABER": "Q 0.00"})
@@ -2365,7 +2316,6 @@ elif selected_menu in ["🛒 Factura de Compras", "🛒 Compras y Gastos"]:
             asiento_prev.append({"Cuenta": cuenta_haber, "DEBE": "Q 0.00", "HABER": f"Q {liq:,.2f}"})
             st.table(pd.DataFrame(asiento_prev))
 
-            # Control de duplicados
             permitir_dup = True
             if num_fac.strip():
                 try:
@@ -2419,7 +2369,6 @@ elif selected_menu in ["🛒 Factura de Compras", "🛒 Compras y Gastos"]:
                         agregar_columnas_extra(cols_f, vals_f, {"idp": float(monto_idp), "firma_electronica": firma_electronica.strip()})
                         c.execute(f"INSERT INTO facturas ({', '.join(cols_f)}) VALUES ({', '.join(['%s'] * len(cols_f))})", tuple(vals_f))
 
-                        # Directorio de terceros (con savepoint para no abortar la transacción si falla)
                         c.execute("SAVEPOINT sp_terc")
                         try:
                             c.execute("""
@@ -2432,7 +2381,6 @@ elif selected_menu in ["🛒 Factura de Compras", "🛒 Compras y Gastos"]:
                         except Exception:
                             c.execute("ROLLBACK TO SAVEPOINT sp_terc")
 
-                        # Entradas de inventario: una por cada línea (costo promedio ponderado) + bitácora del Kárdex
                         n_lineas_guardadas = 0
                         if es_inventario and lineas:
                             costos_final = repartir_costos([l["total"] for l in lineas], base_inventario)
@@ -2442,7 +2390,6 @@ elif selected_menu in ["🛒 Factura de Compras", "🛒 Compras y Gastos"]:
                                 insertar_item_factura(c, fac_id, selected_emp_id, lin, costo_lin, now_str)
                                 n_lineas_guardadas += 1
 
-                        # Asiento contable en la misma transacción
                         cod_d, nom_d = cuenta_debe.split(" - ", 1) if " - " in cuenta_debe else (cuenta_debe, cuenta_debe)
                         cod_h, nom_h = cuenta_haber.split(" - ", 1) if " - " in cuenta_haber else (cuenta_haber, cuenta_haber)
                         cod_i, nom_i = cuenta_idp.split(" - ", 1) if " - " in cuenta_idp else (cuenta_idp, cuenta_idp)
@@ -2452,6 +2399,7 @@ elif selected_menu in ["🛒 Factura de Compras", "🛒 Compras y Gastos"]:
 
                         conn.commit()
                         conn.close()
+                        st.cache_data.clear()
                         st.session_state.c_nonce += 1
                         st.session_state.c_lineas = []
                         st.session_state.c_line_nonce += 1
@@ -2471,7 +2419,6 @@ elif selected_menu in ["🛒 Factura de Compras", "🛒 Compras y Gastos"]:
 
     with t_fc_hist:
         col_idp_sql = ', COALESCE(idp, 0) AS "IDP (Q)"' if st.session_state.get("schema_idp") else ""
-        conn = get_db_connection()
         df_c_hist = pd.read_sql_query(f"""
             SELECT id, fecha AS "Fecha", serie AS "Serie", numero_factura AS "No. Factura",
                    tercero_nombre AS "Proveedor", subtotal AS "Base (Q)", iva AS "IVA (Q)"{col_idp_sql},
@@ -2480,8 +2427,7 @@ elif selected_menu in ["🛒 Factura de Compras", "🛒 Compras y Gastos"]:
                    forma_pago AS "Forma Pago", estado_pago AS "Estado"
             FROM facturas WHERE empresa_id = %s AND tipo = 'COMPRA'
             ORDER BY fecha DESC, created_at DESC
-        """, conn, params=(str(selected_emp_id),))
-        conn.close()
+        """, get_engine(), params=(str(selected_emp_id),))
 
         if not df_c_hist.empty:
             st.dataframe(df_c_hist.drop(columns=["id"]), use_container_width=True)
@@ -2493,7 +2439,6 @@ elif selected_menu in ["🛒 Factura de Compras", "🛒 Compras y Gastos"]:
                 f_ = df_c_hist[df_c_hist['id'] == x].iloc[0]
                 return f"{f_['Fecha']} · Fac {f_['No. Factura']} · {f_['Proveedor']} · Q{float(f_['Total (Q)']):,.2f}"
 
-            # ---------------------------------------------------------------- EDITAR
             with t_h_edit:
                 if st.session_state.get("ce_flash"):
                     st.success(st.session_state.pop("ce_flash"))
@@ -2502,7 +2447,7 @@ elif selected_menu in ["🛒 Factura de Compras", "🛒 Compras y Gastos"]:
                 if row_ce is None:
                     st.error("No se encontró la factura seleccionada.")
                 else:
-                    kx = str(sel_edit)   # las claves llevan el id para que cada factura muestre SUS datos
+                    kx = str(sel_edit)
                     sub_old, iva_old, tot_old = num_seguro(row_ce.get("subtotal")), num_seguro(row_ce.get("iva")), num_seguro(row_ce.get("total"))
                     idp_old = num_seguro(row_ce.get("idp"))
                     t_isr_old, m_isr_old = num_seguro(row_ce.get("tasa_ret_isr")), num_seguro(row_ce.get("monto_ret_isr"))
@@ -2562,7 +2507,7 @@ elif selected_menu in ["🛒 Factura de Compras", "🛒 Compras y Gastos"]:
 
                     base_ce = max(ce_tot - ce_idp, 0.0)
                     if abs(ce_tot - tot_old) < 0.005 and abs(ce_idp - idp_old) < 0.005 and ce_sin_iva == (iva_old == 0):
-                        sub_ce, iva_ce = sub_old, iva_old            # sin cambios en importes: se conserva el desglose original
+                        sub_ce, iva_ce = sub_old, iva_old
                     elif ce_sin_iva:
                         sub_ce, iva_ce = round(base_ce, 2), 0.0
                     else:
@@ -2584,7 +2529,6 @@ elif selected_menu in ["🛒 Factura de Compras", "🛒 Compras y Gastos"]:
                                 now_ce = datetime.now().isoformat()
                                 emp = str(selected_emp_id)
 
-                                # Saldo / estado: se conserva lo ya pagado
                                 if estado_old == "PENDIENTE":
                                     pagado = max(round(liq_old - saldo_old, 2), 0.0)
                                     nuevo_saldo = round(max(liq_ce - pagado, 0.0), 2)
@@ -2608,7 +2552,6 @@ elif selected_menu in ["🛒 Factura de Compras", "🛒 Compras y Gastos"]:
                                     vals.append(float(ce_idp))
                                 c.execute(f"UPDATE facturas SET {', '.join(sets)} WHERE id = %s AND empresa_id = %s", tuple(vals + [sel_edit, emp]))
 
-                                # Reemplazar SOLO el asiento de esta compra (se conserva su número de partida y los pagos)
                                 glosa_old = f"Factura Compra {num_old} de {prov_old}"
                                 c.execute("SELECT MIN(partida_no) FROM libro_diario WHERE empresa_id = %s AND referencia_id = %s AND concepto IN (%s, %s)",
                                           (emp, num_old, glosa_old, f"{glosa_old} (IDP)"))
@@ -2623,12 +2566,10 @@ elif selected_menu in ["🛒 Factura de Compras", "🛒 Compras y Gastos"]:
                                                          ret_ce["m_isr"], ret_ce["m_iva"], liq_ce, ce_num.strip(), ce_prov.strip(), now_ce,
                                                          idp=ce_idp, cod_idp=cod_i, nom_idp=nom_i, partida_no=p_old)
 
-                                # Si cambió el número o el proveedor, actualizar también los pagos ya registrados
                                 if ce_num.strip() != num_old or ce_prov.strip() != prov_old:
                                     c.execute("UPDATE libro_diario SET referencia_id = %s, concepto = %s WHERE empresa_id = %s AND referencia_id = %s AND concepto = %s",
                                               (ce_num.strip(), f"Abono Factura {ce_num.strip()} a {ce_prov.strip()}", emp, num_old, f"Abono Factura {num_old} a {prov_old}"))
 
-                                # Kárdex: si la base de la compra cambió, se re-reparte el costo de sus líneas
                                 aviso_kardex = ""
                                 if st.session_state.get("schema_items"):
                                     c.execute("SELECT id, producto_id, cantidad, costo_total FROM factura_items WHERE factura_id = %s AND empresa_id = %s", (sel_edit, emp))
@@ -2646,6 +2587,7 @@ elif selected_menu in ["🛒 Factura de Compras", "🛒 Compras y Gastos"]:
                                             aviso_kardex = " · Costo del Kárdex recalculado."
                                 conn.commit()
                                 conn.close()
+                                st.cache_data.clear()
                                 msg = "✅ Compra actualizada y asiento contable reemplazado" + aviso_kardex
                                 if borradas == 0:
                                     msg += " · ⚠️ No se encontró el asiento anterior (compra creada con una versión previa): se generó una partida nueva; revisa el Libro Diario por si quedó duplicada."
@@ -2660,7 +2602,6 @@ elif selected_menu in ["🛒 Factura de Compras", "🛒 Compras y Gastos"]:
                                     pass
                                 st.error(f"❌ No se pudo guardar (no se modificó nada): {err}")
 
-            # ---------------------------------------------------------------- AJUSTAR KÁRDEX
             with t_h_kardex:
                 if not st.session_state.get("schema_items"):
                     st.warning("Falta la tabla `factura_items` en la base de datos. Créala con el SQL que te indiqué y recarga la página.")
@@ -2737,6 +2678,7 @@ elif selected_menu in ["🛒 Factura de Compras", "🛒 Compras y Gastos"]:
                                         insertar_item_factura(c, sel_aj, selected_emp_id, lin, costo_lin, now_aj)
                                     conn.commit()
                                     conn.close()
+                                    st.cache_data.clear()
                                     st.session_state["aj_lineas"] = []
                                     st.session_state["aj_line_nonce"] = st.session_state.get("aj_line_nonce", 0) + 1
                                     st.session_state.pop("aj_prod_sel", None)
@@ -2750,7 +2692,6 @@ elif selected_menu in ["🛒 Factura de Compras", "🛒 Compras y Gastos"]:
                                     except Exception:
                                         pass
                                     st.error(f"❌ No se pudo ajustar el Kárdex (no se modificó nada): {err}")
-
 
             if is_admin:
                 with st.expander("🗑️ Eliminar Factura de Compra (Solo Administrador)"):
@@ -2767,7 +2708,6 @@ elif selected_menu in ["🛒 Factura de Compras", "🛒 Compras y Gastos"]:
                             glosa_ab = f"Abono Factura {row_f[0]} a {row_f[1]}"
                             c.execute("DELETE FROM libro_diario WHERE empresa_id = %s AND referencia_id = %s AND concepto IN (%s, %s, %s)",
                                       (str(selected_emp_id), str(row_f[0]), glosa_c, f"{glosa_c} (IDP)", glosa_ab))
-                        # Revertir existencias de las líneas de inventario de esta compra
                         if st.session_state.get("schema_items"):
                             c.execute("SELECT producto_id, cantidad, costo_total FROM factura_items WHERE factura_id = %s AND empresa_id = %s", (del_c_id, str(selected_emp_id)))
                             for pid_i, cant_i, costo_i in c.fetchall():
@@ -2777,6 +2717,7 @@ elif selected_menu in ["🛒 Factura de Compras", "🛒 Compras y Gastos"]:
                         c.execute("DELETE FROM facturas WHERE id = %s AND empresa_id = %s", (del_c_id, str(selected_emp_id)))
                         conn.commit()
                         conn.close()
+                        st.cache_data.clear()
                         st.success("Compra y partida eliminadas.")
                         st.rerun()
         else:
@@ -2799,9 +2740,10 @@ elif selected_menu in ["📈 Factura de Ventas", "📈 Facturación de Ventas"]:
     cuentas_ing = c.fetchall()
     c.execute("SELECT codigo, nombre FROM nomenclatura WHERE empresa_id = %s AND (tipo = 'Activo' OR tipo = 'Pasivo') ORDER BY codigo", (str(selected_emp_id),))
     cuentas_cobro = c.fetchall()
-    c.execute("SELECT nit, nombre FROM terceros_corporativos WHERE tipo IN ('CLIENTE', 'AMBOS') ORDER BY nombre")
-    cli_corp = c.fetchall()
     conn.close()
+
+    cli_corp_df = cargar_terceros(("CLIENTE", "AMBOS"))
+    cli_corp = list(zip(cli_corp_df["nit"], cli_corp_df["nombre"])) if not cli_corp_df.empty else []
 
     opciones_haber = [f"{r[0]} - {r[1]}" for r in cuentas_ing]
     opciones_debe = [f"{r[0]} - {r[1]}" for r in cuentas_cobro]
@@ -2809,7 +2751,6 @@ elif selected_menu in ["📈 Factura de Ventas", "📈 Facturación de Ventas"]:
 
     t_emitir, t_historial = st.tabs(["➕ Emitir Factura de Venta", "📋 Modificar / Corregir Factura"])
 
-    # ------------------------------------------------------------------ EMITIR
     with t_emitir:
         if st.session_state.get("v_flash"):
             st.success(st.session_state.pop("v_flash"))
@@ -2889,7 +2830,6 @@ elif selected_menu in ["📈 Factura de Ventas", "📈 Facturación de Ventas"]:
         cuenta_haber_ingreso = c7.selectbox("Cuenta de Ingreso / HABER *", opciones_haber if opciones_haber else ["4.1.01.03 - Servicios de Transporte y Fletes"],
                                             index=idx_haber_def, key=f"fv_chaber_{int(es_bien)}")
 
-        # Monto total ingresado (se desglosa automáticamente)
         val_total_v = float(pre_v.get("total", 0.0) or 300.0)
         monto_total_fac = st.number_input("Monto Total Factura (Q) *", min_value=0.0, step=50.0, format="%.2f", value=val_total_v, key=f"fv_tot_{base_v}")
 
@@ -2917,7 +2857,6 @@ elif selected_menu in ["📈 Factura de Ventas", "📈 Facturación de Ventas"]:
             t_iva_c, m_iva_c = calc_iva_retenido(iva_v, tipo_iva)
         t_isr_v, m_isr_v, t_iva_v, m_iva_v = t_isr_c, m_isr_c, t_iva_c, m_iva_c
 
-        # ---- Constancia de retención (número, fecha y monto) ----
         const_num, const_fecha = "", ""
         if aplica_isr or aplica_iva:
             st.markdown("**🧾 Constancia de retención practicada por el cliente**")
@@ -2934,9 +2873,9 @@ elif selected_menu in ["📈 Factura de Ventas", "📈 Facturación de Ventas"]:
 
         liq_v = round(tot_v - m_isr_v - m_iva_v, 2)
 
-        # ---- Artículos vendidos: existencias y costo de ventas ----
         costo_estimado = 0.0
         permitir_neg = False
+        faltantes_stock = []
         if es_bien and lineas_v:
             mapa_prod = {str(r['id']): (num_seguro(r['existencia']), num_seguro(r['costo_promedio'])) for _, r in productos_v.iterrows()}
             requerido = {}
@@ -3021,11 +2960,9 @@ elif selected_menu in ["📈 Factura de Ventas", "📈 Facturación de Ventas"]:
                     except Exception:
                         c.execute("ROLLBACK TO SAVEPOINT sp_terc_v")
 
-                    # Asiento de la venta (con constancia de retención)
                     registrar_partida_venta(c, selected_emp_id, fecha_fac, cuenta_debe_cobro, cuenta_haber_ingreso, sub_v, iva_v,
                                             m_isr_v, m_iva_v, liq_v, num_s, cli_s, now_str, const_num=const_num, const_fecha=const_fecha)
 
-                    # Descarga del Kárdex + costo de ventas
                     costo_real, n_art = 0.0, 0
                     if es_bien and lineas_v:
                         mov_v = mk_mov(selected_emp_id, fecha_fac, fac_id, num_s, f"Venta {num_s} - {cli_s}")
@@ -3038,6 +2975,7 @@ elif selected_menu in ["📈 Factura de Ventas", "📈 Facturación de Ventas"]:
 
                     conn.commit()
                     conn.close()
+                    st.cache_data.clear()
                     st.session_state.v_nonce += 1
                     st.session_state.v_lineas = []
                     st.session_state.v_line_nonce += 1
@@ -3056,13 +2994,11 @@ elif selected_menu in ["📈 Factura de Ventas", "📈 Facturación de Ventas"]:
                         pass
                     st.error(f"❌ Error al guardar en base de datos (no se guardó nada): {err}")
 
-    # ------------------------------------------------------------------ HISTORIAL / EDICIÓN
     with t_historial:
         fc_v = st.session_state.get("fact_cols", set())
         extra_sel = ", " + ", ".join(f"{col} AS {al}" if col in fc_v else f"NULL AS {al}"
                                      for col, al in (("constancia_retencion", "_cnum"), ("constancia_fecha", "_cfec"),
                                                      ("comprobante_credito", "_comp"), ("firma_electronica", "_firma")))
-        conn = get_db_connection()
         df_ventas = pd.read_sql_query(f"""
             SELECT id, fecha AS "Fecha", serie AS "Serie", numero_factura AS "No. DTE",
                    tercero_nombre AS "Cliente", tercero_nit AS "NIT", subtotal AS "Base (Q)", iva AS "IVA (Q)",
@@ -3075,8 +3011,7 @@ elif selected_menu in ["📈 Factura de Ventas", "📈 Facturación de Ventas"]:
             FROM facturas
             WHERE empresa_id = %s AND tipo = 'VENTA'
             ORDER BY fecha DESC, created_at DESC
-        """, conn, params=(str(selected_emp_id),))
-        conn.close()
+        """, get_engine(), params=(str(selected_emp_id),))
 
         if not df_ventas.empty:
             st.dataframe(df_ventas.drop(columns=[x for x in df_ventas.columns if str(x).startswith("_")]), use_container_width=True)
@@ -3096,7 +3031,7 @@ elif selected_menu in ["📈 Factura de Ventas", "📈 Facturación de Ventas"]:
             )
 
             row_e = df_ventas[df_ventas['id'] == fac_edit_id].iloc[0]
-            kx = str(fac_edit_id)   # las claves llevan el id para que cada factura muestre SUS propios datos
+            kx = str(fac_edit_id)
             num_old, cli_old = str(row_e['No. DTE']).strip(), str(row_e['Cliente']).strip()
             tot_old, iva_old, sub_old = num_seguro(row_e['Total (Q)']), num_seguro(row_e['IVA (Q)']), num_seguro(row_e['Base (Q)'])
             m_isr_old, m_iva_old = num_seguro(row_e['_misr']), num_seguro(row_e['_miva'])
@@ -3171,7 +3106,6 @@ elif selected_menu in ["📈 Factura de Ventas", "📈 Facturación de Ventas"]:
                         emp = str(selected_emp_id)
                         num_new, cli_new = edit_num.strip(), edit_cli.strip()
 
-                        # 1. Saldo y estado de cobro: se conserva lo ya cobrado
                         estado_old = str(row_e['Estado'] or "")
                         liq_old, saldo_old = num_seguro(row_e['Líquido (Q)']), num_seguro(row_e['_saldo'])
                         if estado_old == "PENDIENTE":
@@ -3181,7 +3115,6 @@ elif selected_menu in ["📈 Factura de Ventas", "📈 Facturación de Ventas"]:
                         else:
                             nuevo_saldo, nuevo_estado = saldo_old, estado_old
 
-                        # 2. Actualizar la factura
                         sets = ["fecha = %s", "numero_factura = %s", "serie = %s", "tercero_nombre = %s", "tercero_nit = %s",
                                 "subtotal = %s", "iva = %s", "total = %s",
                                 "aplica_ret_isr = %s", "tasa_ret_isr = %s", "monto_ret_isr = %s",
@@ -3201,12 +3134,10 @@ elif selected_menu in ["📈 Factura de Ventas", "📈 Facturación de Ventas"]:
                                 vals.append(val_x)
                         c.execute(f"UPDATE facturas SET {', '.join(sets)} WHERE id = %s AND empresa_id = %s", tuple(vals + [fac_edit_id, emp]))
 
-                        # 3. Reemplazar SOLO el asiento de esta venta (se conservan cobros y costo de ventas)
                         p_old, borradas = borrar_partida_venta(c, emp, num_old, cli_old)
                         registrar_partida_venta(c, emp, edit_fecha, edit_cdebe, edit_chaber, sub_mod, iva_mod, edit_m_isr, edit_m_iva, liq_mod,
                                                 num_new, cli_new, now_mod, const_num=edit_cnum, const_fecha=edit_cfec, partida_no=p_old)
 
-                        # 4. Si cambió el número o el cliente, actualizar cobros, costo de ventas y bitácora del Kárdex
                         if num_new != num_old or cli_new != cli_old:
                             for g_old, g_new in ((f"Cobro Factura {num_old} de {cli_old}", f"Cobro Factura {num_new} de {cli_new}"),
                                                  (glosa_costo_venta(num_old, cli_old), glosa_costo_venta(num_new, cli_new))):
@@ -3216,6 +3147,7 @@ elif selected_menu in ["📈 Factura de Ventas", "📈 Facturación de Ventas"]:
                                 c.execute("UPDATE kardex_mov SET referencia = %s WHERE factura_id = %s AND empresa_id = %s", (num_new, fac_edit_id, emp))
                         conn.commit()
                         conn.close()
+                        st.cache_data.clear()
                         if borradas == 0:
                             st.session_state["v_flash_warn"] = "No se encontró el asiento anterior de esta factura (posiblemente creada con una versión previa); se generó una partida nueva. Revisa el Libro Diario por si quedó duplicada."
                         st.session_state["v_flash_ok"] = "✅ Factura de venta y asiento contable actualizados con éxito."
@@ -3258,6 +3190,7 @@ elif selected_menu in ["📈 Factura de Ventas", "📈 Facturación de Ventas"]:
                             c.execute("DELETE FROM facturas WHERE id = %s AND empresa_id = %s", (fac_eliminar, emp))
                             conn.commit()
                             conn.close()
+                            st.cache_data.clear()
                             st.success("Factura y asientos eliminados exitosamente.")
                             st.rerun()
                         except Exception as err:
@@ -3293,7 +3226,8 @@ elif selected_menu == "🏠 Despensa Familiar (Cocina)":
         );
     """)
     conn.commit()
-    df_desp = pd.read_sql_query("SELECT id, nombre, categoria, unidad, stock_actual, stock_minimo FROM despensa_articulos ORDER BY categoria, nombre", conn)
+    conn.close()
+    df_desp = pd.read_sql_query("SELECT id, nombre, categoria, unidad, stock_actual, stock_minimo FROM despensa_articulos ORDER BY categoria, nombre", get_engine())
     if not df_desp.empty:
         df_desp = df_desp.rename(columns={
             'nombre': 'Artículo',
@@ -3302,7 +3236,6 @@ elif selected_menu == "🏠 Despensa Familiar (Cocina)":
             'stock_actual': 'Existencia',
             'stock_minimo': 'Mínimo'
         })
-    conn.close()
 
     t_desp1, t_desp2, t_desp3 = st.tabs(["📦 Inventario de Alimentos", "➕ Registrar Consumo", "🛒 Ingreso de Víveres"])
     with t_desp1:
@@ -3364,8 +3297,7 @@ elif selected_menu == "🏠 Despensa Familiar (Cocina)":
 # ==========================================
 elif selected_menu == "👥 Directorio Terceros (Clientes/Proveedores)":
     st.title("👥 Directorio Corporativo de Clientes y Proveedores")
-    conn = get_db_connection()
-    df_terc = pd.read_sql_query("SELECT nit, nombre, tipo, direccion, telefono, email FROM terceros_corporativos ORDER BY nombre", conn)
+    df_terc = pd.read_sql_query("SELECT nit, nombre, tipo, direccion, telefono, email FROM terceros_corporativos ORDER BY nombre", get_engine())
     if not df_terc.empty:
         df_terc = df_terc.rename(columns={
             'nit': 'NIT',
@@ -3375,8 +3307,6 @@ elif selected_menu == "👥 Directorio Terceros (Clientes/Proveedores)":
             'telefono': 'Teléfono',
             'email': 'Correo'
         })
-    conn.close()
-    if not df_terc.empty:
         st.dataframe(df_terc, use_container_width=True)
     with st.expander("➕ Registrar Nuevo Cliente / Proveedor"):
         with st.form("f_terc"):
@@ -3392,6 +3322,7 @@ elif selected_menu == "👥 Directorio Terceros (Clientes/Proveedores)":
                     c.execute("INSERT INTO terceros_corporativos VALUES (%s, %s, %s, %s, %s, '', '', %s) ON CONFLICT (nit) DO UPDATE SET nombre = EXCLUDED.nombre",
                               (f"terc-{int(datetime.now().timestamp())}", tnit.strip().upper(), tnom.strip(), ttipo, tdir.strip(), datetime.now().isoformat()))
                     conn.commit(); conn.close()
+                    st.cache_data.clear()
                     st.success("Registrado."); st.rerun()
 
 # ==========================================
@@ -3401,19 +3332,17 @@ elif selected_menu == "💳 Cuentas por Pagar (Proveedores)":
     if not selected_emp_id: st.stop()
     st.title(f"💳 Cuentas por Pagar — {selected_empresa_info[1]}")
 
-    conn = get_db_connection()
     df_comp = pd.read_sql_query("""
         SELECT id, fecha, serie, numero_factura, tercero_nit, tercero_nombre, total, saldo_pendiente, estado_pago, forma_pago
         FROM facturas WHERE empresa_id = %s AND tipo = 'COMPRA'
         ORDER BY fecha ASC, created_at ASC
-    """, conn, params=(str(selected_emp_id),))
-    conn.close()
+    """, get_engine(), params=(str(selected_emp_id),))
     for col_n in ("total", "saldo_pendiente"):
         df_comp[col_n] = pd.to_numeric(df_comp[col_n], errors="coerce").fillna(0.0)
     df_comp["nit_key"] = df_comp["tercero_nit"].apply(_limpiar_nit)
     df_pend = df_comp[df_comp["estado_pago"] == "PENDIENTE"].copy()
 
-    prov_dir = listar_proveedores(selected_emp_id)          # proveedores registrados (directorio + facturas)
+    prov_dir = listar_proveedores(selected_emp_id)
     saldo_por_nit = df_pend.groupby("nit_key")["saldo_pendiente"].sum().to_dict() if not df_pend.empty else {}
 
     opciones_prov = {"📋 Todos los proveedores": None}
@@ -3423,7 +3352,6 @@ elif selected_menu == "💳 Cuentas por Pagar (Proveedores)":
 
     t_cxp1, t_cxp2, t_cxp3, t_cxp4 = st.tabs(["📋 Pendientes de Pago", "📊 Resumen por Proveedor", "🏭 Proveedores Registrados", "🛠️ Regularizar"])
 
-    # ---- Pendientes + registro de pagos ----
     with t_cxp1:
         sel_prov_lbl = st.selectbox("🏭 Proveedor:", list(opciones_prov.keys()), key="cxp_prov_filter")
         nit_sel = opciones_prov[sel_prov_lbl]
@@ -3482,7 +3410,6 @@ elif selected_menu == "💳 Cuentas por Pagar (Proveedores)":
                                 pass
                             st.error(f"❌ No se pudo aplicar el pago: {err}")
 
-    # ---- Resumen por proveedor ----
     with t_cxp2:
         if df_pend.empty:
             st.info("No hay saldos pendientes con proveedores.")
@@ -3496,7 +3423,6 @@ elif selected_menu == "💳 Cuentas por Pagar (Proveedores)":
             st.dataframe(df_res, use_container_width=True)
             st.metric("Total por pagar a proveedores", f"Q {df_res['Saldo Pendiente (Q)'].sum():,.2f}")
 
-    # ---- Proveedores registrados ----
     with t_cxp3:
         buscar_prov = st.text_input("🔎 Buscar proveedor (nombre o NIT):", key="cxp_buscar_prov")
         if prov_dir.empty:
@@ -3519,13 +3445,11 @@ elif selected_menu == "💳 Cuentas por Pagar (Proveedores)":
             st.dataframe(df_reg, use_container_width=True)
             st.caption(f"{len(df_reg)} proveedor(es) · incluye los del Directorio de Terceros y los que ya tienen facturas en esta empresa.")
 
-    # ---- Regularizar facturas guardadas sin saldo/estado ----
     with t_cxp4:
         if not is_admin:
             st.info("Solo un administrador puede regularizar facturas.")
         else:
             st.markdown("**Facturas a crédito que no aparecen como pendientes** (guardadas sin saldo o sin estado de pago y sin abonos registrados).")
-            conn = get_db_connection()
             df_cand = pd.read_sql_query("""
                 SELECT f.id, f.fecha, f.numero_factura, f.tercero_nombre, f.total, f.total_a_pagar_cobrar, f.estado_pago
                 FROM facturas f
@@ -3537,8 +3461,7 @@ elif selected_menu == "💳 Cuentas por Pagar (Proveedores)":
                                   WHERE d.empresa_id = f.empresa_id AND d.referencia_id = f.numero_factura
                                     AND d.concepto LIKE 'Abono Factura%%')
                 ORDER BY f.fecha
-            """, conn, params=(str(selected_emp_id),))
-            conn.close()
+            """, get_engine(), params=(str(selected_emp_id),))
 
             if df_cand.empty:
                 st.success("No se encontraron facturas a crédito por regularizar.")
@@ -3575,15 +3498,13 @@ elif selected_menu == "💳 Cuentas por Pagar (Proveedores)":
 elif selected_menu == "💰 Cuentas por Cobrar (Clientes)":
     if not selected_emp_id: st.stop()
     st.title(f"💰 Cuentas por Cobrar — {selected_empresa_info[1]}")
-    conn = get_db_connection()
     col_comp_sql = ', COALESCE(comprobante_credito, \'\') AS "Comprobante Crédito"' if "comprobante_credito" in st.session_state.get("fact_cols", set()) else ""
     df_cxc = pd.read_sql_query(f"""
         SELECT id, fecha AS "Fecha", serie AS "Serie", numero_factura AS "No. DTE",
                tercero_nombre AS "Cliente", total AS "Total (Q)", saldo_pendiente AS "Saldo Pendiente (Q)"{col_comp_sql}
         FROM facturas WHERE empresa_id = %s AND tipo = 'VENTA' AND estado_pago = 'PENDIENTE'
         ORDER BY fecha ASC
-    """, conn, params=(str(selected_emp_id),))
-    conn.close()
+    """, get_engine(), params=(str(selected_emp_id),))
 
     if df_cxc.empty:
         st.success("✨ ¡Excelente! No hay facturas de clientes pendientes de cobro.")
@@ -3643,9 +3564,9 @@ elif selected_menu == "📦 Control de Inventarios (Kárdex)":
     info_cols = c.fetchall()
     nombres_cols = [r[0].lower() for r in info_cols]
     dict_tipos = {r[0].lower(): r[1].lower() for r in info_cols}
-
-    df_prod = pd.read_sql_query("SELECT * FROM productos ORDER BY codigo ASC", conn)
     conn.close()
+
+    df_prod = pd.read_sql_query("SELECT * FROM productos ORDER BY codigo ASC", get_engine())
 
     if not df_prod.empty:
         cols_mostrar = {}
@@ -3661,7 +3582,6 @@ elif selected_menu == "📦 Control de Inventarios (Kárdex)":
     else:
         st.info("No hay productos registrados en el catálogo.")
 
-    # Pestañas o secciones para Crear y Modificar
     t_crear_p, t_editar_p, t_bit, t_fac = st.tabs(["➕ Crear Nuevo Producto", "✏️ Modificar / Editar Producto",
                                                    "📜 Bitácora por Producto", "🧾 Facturas e Inventario"])
 
@@ -3726,6 +3646,7 @@ elif selected_menu == "📦 Control de Inventarios (Kárdex)":
                                                  valores[0], "SALDO INICIAL", float(pexi), float(pexi) * float(pcost), float(pexi), float(pcost))
                         conn.commit()
                         conn.close()
+                        st.cache_data.clear()
                         st.success(f"✅ Producto '{pdesc.strip()}' guardado exitosamente con código {pcod.strip()}.")
                         st.rerun()
                     except Exception as err:
@@ -3771,6 +3692,7 @@ elif selected_menu == "📦 Control de Inventarios (Kárdex)":
                                                      abs(dif_ex), abs(dif_ex) * float(edit_pcost), float(edit_pexi), float(edit_pcost))
                             conn.commit()
                             conn.close()
+                            st.cache_data.clear()
                             st.success(f"✅ Producto '{edit_pdesc.strip()}' actualizado exitosamente.")
                             st.rerun()
                         except Exception as err:
@@ -3787,6 +3709,7 @@ elif selected_menu == "📦 Control de Inventarios (Kárdex)":
                             c.execute("DELETE FROM productos WHERE id = %s", (prod_id_edit,))
                             conn.commit()
                             conn.close()
+                            st.cache_data.clear()
                             st.warning(f"Producto '{row_prod['descripcion']}' eliminado.")
                             st.rerun()
                         except Exception as err:
@@ -3794,7 +3717,6 @@ elif selected_menu == "📦 Control de Inventarios (Kárdex)":
         else:
             st.info("No hay productos disponibles para editar.")
 
-    # ------------------------------------------------------------------ BITÁCORA POR PRODUCTO
     with t_bit:
         if not st.session_state.get("schema_kardex"):
             st.warning("Falta la tabla de bitácora `kardex_mov`. Recarga la página para que se cree.")
@@ -3824,9 +3746,7 @@ elif selected_menu == "📦 Control de Inventarios (Kárdex)":
                 q_mov += " AND m.producto_id = %s"
                 params_mov.append(str(pid_sel))
             q_mov += " ORDER BY m.fecha, m.created_at"
-            conn = get_db_connection()
-            df_mov = pd.read_sql_query(q_mov, conn, params=tuple(params_mov))
-            conn.close()
+            df_mov = pd.read_sql_query(q_mov, get_engine(), params=tuple(params_mov))
 
             if pid_sel is not None:
                 fila_p = df_prod[df_prod['id'] == pid_sel].iloc[0]
@@ -3865,7 +3785,6 @@ elif selected_menu == "📦 Control de Inventarios (Kárdex)":
                     st.markdown("---")
                     panel_detalle_factura(str(fid_final), "kb", selected_emp_id)
 
-    # ------------------------------------------------------------------ FACTURAS E INVENTARIO
     with t_fac:
         if not st.session_state.get("schema_items"):
             st.warning("Falta la tabla `factura_items`. Recarga la página para que se cree.")
@@ -3887,9 +3806,7 @@ elif selected_menu == "📦 Control de Inventarios (Kárdex)":
                 q_fac += " AND f.tipo = %s"
                 params_fac.append("COMPRA" if fd_tipo == "Compras" else "VENTA")
             q_fac += " ORDER BY f.fecha DESC"
-            conn = get_db_connection()
-            df_fac = pd.read_sql_query(q_fac, conn, params=tuple(params_fac))
-            conn.close()
+            df_fac = pd.read_sql_query(q_fac, get_engine(), params=tuple(params_fac))
             df_fac["Líneas Kárdex"] = pd.to_numeric(df_fac["Líneas Kárdex"], errors="coerce").fillna(0).astype(int)
             df_fac["Toca inventario"] = df_fac.apply(
                 lambda r_f: ("Sí" if str(r_f["Cuenta"] or "").startswith("1.1.04") else "No") if r_f["Tipo"] == "COMPRA" else "—", axis=1)
@@ -3918,7 +3835,6 @@ elif selected_menu == "📦 Control de Inventarios (Kárdex)":
                 if fid_final_f:
                     st.markdown("---")
                     panel_detalle_factura(str(fid_final_f), "kf", selected_emp_id)
-
 
 # ==========================================
 # 9. LIBRO DE COMPRAS (SAT)
@@ -3964,7 +3880,6 @@ elif selected_menu == "📋 Libro de Ventas (SAT)":
 elif selected_menu == "📑 Libro de Retenciones":
     if not selected_emp_id: st.stop()
     st.title(f"📑 Libro de Retenciones Fiscales (SAT) — {selected_empresa_info[1]}")
-    conn = get_db_connection()
     col_const_sql = (', COALESCE(constancia_retencion, \'\') AS "No. Constancia", COALESCE(constancia_fecha, \'\') AS "Fecha Constancia"'
                      if "constancia_retencion" in st.session_state.get("fact_cols", set()) and "constancia_fecha" in st.session_state.get("fact_cols", set()) else "")
     df_ret = pd.read_sql_query(f"""
@@ -3972,8 +3887,7 @@ elif selected_menu == "📑 Libro de Retenciones":
                tercero_nombre AS "Tercero", subtotal AS "Base (Q)", monto_ret_isr AS "Retención ISR (Q)", monto_ret_iva AS "Retención IVA (Q)"{col_const_sql}
         FROM facturas WHERE empresa_id = %s AND (monto_ret_isr > 0 OR monto_ret_iva > 0)
         ORDER BY fecha DESC
-    """, conn, params=(str(selected_emp_id),))
-    conn.close()
+    """, get_engine(), params=(str(selected_emp_id),))
     if not df_ret.empty:
         st.dataframe(df_ret, use_container_width=True)
     else:
@@ -3985,15 +3899,13 @@ elif selected_menu == "📑 Libro de Retenciones":
 elif selected_menu == "📖 Libro Diario":
     if not selected_emp_id: st.stop()
     st.title(f"📖 Libro Diario — {selected_empresa_info[1]}")
-    conn = get_db_connection()
     df_ld = pd.read_sql_query("""
         SELECT partida_no AS "Partida #", fecha AS "Fecha", codigo_cuenta AS "Código",
                nombre_cuenta AS "Cuenta", debe AS "Debe (Q)", haber AS "Haber (Q)",
                concepto AS "Glosa", referencia_id AS "Documento"
         FROM libro_diario WHERE empresa_id = %s
         ORDER BY partida_no ASC, id ASC
-    """, conn, params=(str(selected_emp_id),))
-    conn.close()
+    """, get_engine(), params=(str(selected_emp_id),))
 
     if not df_ld.empty:
         c1, c2 = st.columns(2)
@@ -4009,9 +3921,7 @@ elif selected_menu == "📖 Libro Diario":
 elif selected_menu == "📚 Libro Mayor":
     if not selected_emp_id: st.stop()
     st.title(f"📚 Libro Mayor — {selected_empresa_info[1]}")
-    conn = get_db_connection()
-    df_ld_m = pd.read_sql_query("SELECT codigo_cuenta, nombre_cuenta, debe, haber FROM libro_diario WHERE empresa_id = %s", conn, params=(str(selected_emp_id),))
-    conn.close()
+    df_ld_m = pd.read_sql_query("SELECT codigo_cuenta, nombre_cuenta, debe, haber FROM libro_diario WHERE empresa_id = %s", get_engine(), params=(str(selected_emp_id),))
 
     if not df_ld_m.empty:
         df_may = df_ld_m.groupby(['codigo_cuenta', 'nombre_cuenta']).agg({'debe': 'sum', 'haber': 'sum'}).reset_index()
@@ -4029,8 +3939,8 @@ elif selected_menu == "⚖️ Balance General (Saldos)":
     if not selected_emp_id: st.stop()
     st.title(f"⚖️ Balance General de Saldos — {selected_empresa_info[1]}")
 
-    conn = get_db_connection()
-    df_anios_b = pd.read_sql_query("SELECT DISTINCT SUBSTRING(fecha FROM 1 FOR 4) AS anio FROM libro_diario WHERE empresa_id = %s ORDER BY anio DESC", conn, params=(str(selected_emp_id),))
+    engine = get_engine()
+    df_anios_b = pd.read_sql_query("SELECT DISTINCT SUBSTRING(fecha FROM 1 FOR 4) AS anio FROM libro_diario WHERE empresa_id = %s ORDER BY anio DESC", engine, params=(str(selected_emp_id),))
     anios_b = df_anios_b['anio'].dropna().tolist() if not df_anios_b.empty else [str(datetime.now().year)]
 
     col_b1, col_b2, col_b3 = st.columns([2, 1.5, 1])
@@ -4050,8 +3960,7 @@ elif selected_menu == "⚖️ Balance General (Saldos)":
             GROUP BY d.codigo_cuenta, d.nombre_cuenta, SUBSTRING(d.fecha FROM 6 FOR 2)
             ORDER BY d.codigo_cuenta
         """
-        df_raw_b = pd.read_sql_query(q_b_acum, conn, params=(str(selected_emp_id), str(anio_b)))
-        conn.close()
+        df_raw_b = pd.read_sql_query(q_b_acum, engine, params=(str(selected_emp_id), str(anio_b)))
 
         if not df_raw_b.empty:
             df_raw_b['neto'] = df_raw_b['tot_debe'] - df_raw_b['tot_haber']
@@ -4084,8 +3993,7 @@ elif selected_menu == "⚖️ Balance General (Saldos)":
             WHERE {cond_b}
             GROUP BY codigo_cuenta, nombre_cuenta ORDER BY codigo_cuenta
         """
-        df_b = pd.read_sql_query(q_b, conn, params=tuple(params_b))
-        conn.close()
+        df_b = pd.read_sql_query(q_b, engine, params=tuple(params_b))
 
         if not df_b.empty:
             df_b['Saldo Deudor (Q)'] = df_b.apply(lambda r: round(r['Total Debe (Q)'] - r['Total Haber (Q)'], 2) if r['Total Debe (Q)'] >= r['Total Haber (Q)'] else 0.0, axis=1)
@@ -4110,8 +4018,8 @@ elif selected_menu == "🏛️ Balance Situación Financiera":
     st.title(f"🏛️ Balance de Situación Financiera — {selected_empresa_info[1]}")
     st.caption(f"Régimen Fiscal: {selected_empresa_info[3]}")
 
-    conn = get_db_connection()
-    df_anios_s = pd.read_sql_query("SELECT DISTINCT SUBSTRING(fecha FROM 1 FOR 4) AS anio FROM libro_diario WHERE empresa_id = %s ORDER BY anio DESC", conn, params=(str(selected_emp_id),))
+    engine = get_engine()
+    df_anios_s = pd.read_sql_query("SELECT DISTINCT SUBSTRING(fecha FROM 1 FOR 4) AS anio FROM libro_diario WHERE empresa_id = %s ORDER BY anio DESC", engine, params=(str(selected_emp_id),))
     anios_s = df_anios_s['anio'].dropna().tolist() if not df_anios_s.empty else [str(datetime.now().year)]
 
     col_s1, col_s2, col_s3 = st.columns([2, 1.5, 1])
@@ -4132,15 +4040,12 @@ elif selected_menu == "🏛️ Balance Situación Financiera":
             GROUP BY d.codigo_cuenta, d.nombre_cuenta, n.tipo, SUBSTRING(d.fecha FROM 6 FOR 2)
             ORDER BY d.codigo_cuenta
         """
-        df_sit_raw = pd.read_sql_query(q_sit_acum, conn, params=(str(selected_emp_id), str(anio_sit)))
-        conn.close()
+        df_sit_raw = pd.read_sql_query(q_sit_acum, engine, params=(str(selected_emp_id), str(anio_sit)))
 
         if not df_sit_raw.empty:
-            # Saldo natural: Activo y Gasto son deudores (debe - haber); Pasivo, Capital e Ingreso son acreedores (haber - debe)
             df_sit_raw['saldo'] = df_sit_raw.apply(
                 lambda r: (r['tot_debe'] - r['tot_haber']) if r['tipo'] in ('Activo', 'Gasto', 'Costo') else (r['tot_haber'] - r['tot_debe']), axis=1
             )
-            # Matriz horizontal
             piv_sit = df_sit_raw[df_sit_raw['tipo'].isin(['Activo', 'Pasivo', 'Capital'])].pivot_table(
                 index=['codigo_cuenta', 'nombre_cuenta', 'tipo'], columns='mes', values='saldo', aggfunc='sum', fill_value=0.0
             ).reset_index()
@@ -4150,7 +4055,6 @@ elif selected_menu == "🏛️ Balance Situación Financiera":
             cols_m = sorted(meses_nombres.keys())
             piv_sit['TOTAL ANUAL ACUMULADO (Q)'] = piv_sit[cols_m].sum(axis=1)
 
-            # Inyectar fila de Ganancia Neta mes a mes para que cuadre exactamente
             fila_ganancia = {"codigo_cuenta": "3.2.01.01", "nombre_cuenta": "Ganancia Neta del Ejercicio (Después de ISR)", "tipo": "Capital"}
             for m_k in cols_m:
                 sub_m = df_sit_raw[df_sit_raw['mes'] == m_k]
@@ -4190,15 +4094,12 @@ elif selected_menu == "🏛️ Balance Situación Financiera":
             GROUP BY n.codigo, n.nombre, n.tipo
             ORDER BY n.codigo ASC
         """
-        df_s_rep = pd.read_sql_query(q_s_rep, conn, params=tuple(params_sit))
-        conn.close()
+        df_s_rep = pd.read_sql_query(q_s_rep, engine, params=tuple(params_sit))
 
         if not df_s_rep.empty:
-            # Saldo natural: Activo y Gasto son deudores; Pasivo, Capital e Ingreso son acreedores
             df_s_rep['Saldo'] = df_s_rep.apply(
                 lambda r: (r['tot_debe'] - r['tot_haber']) if r['tipo'] in ('Activo', 'Gasto', 'Costo') else (r['tot_haber'] - r['tot_debe']), axis=1
             )
-            # Cálculo de ganancia
             tot_ing = df_s_rep[df_s_rep['tipo'] == 'Ingreso']['Saldo'].sum()
             tot_gas = df_s_rep[df_s_rep['tipo'].isin(['Gasto', 'Costo'])]['Saldo'].sum()
             ut_ant = tot_ing - tot_gas
@@ -4250,8 +4151,8 @@ elif selected_menu == "📉 Estado de Resultados":
     st.title(f"📉 Estado de Resultados Oficial — {selected_empresa_info[1]}")
     st.caption(f"Régimen Fiscal: {selected_empresa_info[3]}")
 
-    conn = get_db_connection()
-    df_anios_er = pd.read_sql_query("SELECT DISTINCT SUBSTRING(fecha FROM 1 FOR 4) AS anio FROM libro_diario WHERE empresa_id = %s ORDER BY anio DESC", conn, params=(str(selected_emp_id),))
+    engine = get_engine()
+    df_anios_er = pd.read_sql_query("SELECT DISTINCT SUBSTRING(fecha FROM 1 FOR 4) AS anio FROM libro_diario WHERE empresa_id = %s ORDER BY anio DESC", engine, params=(str(selected_emp_id),))
     anios_er = df_anios_er['anio'].dropna().tolist() if not df_anios_er.empty else [str(datetime.now().year)]
 
     col_e1, col_e2, col_e3 = st.columns([2, 1.5, 1])
@@ -4265,7 +4166,6 @@ elif selected_menu == "📉 Estado de Resultados":
         mes_er = st.selectbox("Seleccionar Mes:", list(meses_nombres.keys()), index=hoy_gt().month - 1,
                               format_func=lambda x: f"{x} - {meses_nombres[x]}", key="er_mes_sel")
 
-    # Movimiento por cuenta y mes. Costo de Ventas = solo cuentas de costo (5.x), alimentadas por la salida del Kárdex.
     q_er = """
         SELECT d.codigo_cuenta AS codigo, d.nombre_cuenta AS cuenta, n.tipo AS tipo,
                SUBSTRING(d.fecha FROM 6 FOR 2) AS mes,
@@ -4275,8 +4175,7 @@ elif selected_menu == "📉 Estado de Resultados":
         WHERE d.empresa_id = %s AND SUBSTRING(d.fecha FROM 1 FOR 4) = %s AND n.tipo IN ('Ingreso', 'Costo', 'Gasto')
         GROUP BY d.codigo_cuenta, d.nombre_cuenta, n.tipo, SUBSTRING(d.fecha FROM 6 FOR 2)
         ORDER BY d.codigo_cuenta"""
-    df_er = pd.read_sql_query(q_er, conn, params=(str(selected_emp_id), str(anio_er)))
-    conn.close()
+    df_er = pd.read_sql_query(q_er, engine, params=(str(selected_emp_id), str(anio_er)))
 
     if df_er.empty:
         st.info("Sin operaciones registradas en este ejercicio fiscal.")
@@ -4378,9 +4277,7 @@ elif selected_menu == "🗂️ Nomenclatura Contable":
     if not selected_emp_id: st.stop()
     st.title(f"🗂️ Nomenclatura Contable — {selected_empresa_info[1]}")
     st.caption("Estructura: 1 Activo (1.1 Corriente, 1.2 No Corriente) · 2 Pasivo (2.1 Corriente, 2.2 No Corriente) · 3 Patrimonio / Capital · 4 Ingresos · 5 Costos (5.1 Costo de Ventas) · 6 Gastos (6.1 Gastos de Operación)")
-    conn = get_db_connection()
-    df_nom = pd.read_sql_query("SELECT codigo, nombre, tipo FROM nomenclatura WHERE empresa_id = %s ORDER BY codigo", conn, params=(str(selected_emp_id),))
-    conn.close()
+    df_nom = pd.read_sql_query("SELECT codigo, nombre, tipo FROM nomenclatura WHERE empresa_id = %s ORDER BY codigo", get_engine(), params=(str(selected_emp_id),))
 
     if not df_nom.empty:
         df_nom = df_nom.sort_values("codigo", key=lambda s: s.map(orden_codigo)).reset_index(drop=True)
@@ -4413,6 +4310,7 @@ elif selected_menu == "🗂️ Nomenclatura Contable":
                         c.execute("INSERT INTO nomenclatura (empresa_id, codigo, nombre, tipo) VALUES (%s, %s, %s, %s)",
                                   (str(selected_emp_id), cod_n, nom_c.strip(), tip_c))
                         conn.commit(); conn.close()
+                        st.cache_data.clear()
                         st.success("Cuenta agregada exitosamente."); st.rerun()
 
     if is_admin:
@@ -4453,10 +4351,9 @@ elif selected_menu == "👤 Control de Usuarios (Admin)":
     if not is_admin: st.error("Acceso restringido."); st.stop()
     st.title("👤 Control de Usuarios del Sistema")
 
-    conn = get_db_connection()
-    df_users = pd.read_sql_query("SELECT id, username, name, email, role, status, assigned_empresas FROM users ORDER BY name", conn)
-    df_emp_all = pd.read_sql_query("SELECT id, nombre, nit FROM empresas ORDER BY nombre", conn)
-    conn.close()
+    engine = get_engine()
+    df_users = pd.read_sql_query("SELECT id, username, name, email, role, status, assigned_empresas FROM users ORDER BY name", engine)
+    df_emp_all = pd.read_sql_query("SELECT id, nombre, nit FROM empresas ORDER BY nombre", engine)
 
     mapa_emp = {r['id']: f"{r['nombre']} (NIT: {r['nit']})" for _, r in df_emp_all.iterrows()}
 
@@ -4479,7 +4376,6 @@ elif selected_menu == "👤 Control de Usuarios (Admin)":
 
     t_edit_u, t_new_u = st.tabs(["✏️ Editar Usuario / Accesos a Empresas", "➕ Crear Usuario"])
 
-    # ---------- EDITAR ----------
     with t_edit_u:
         if df_users.empty:
             st.info("No hay usuarios para editar.")
@@ -4528,7 +4424,6 @@ elif selected_menu == "👤 Control de Usuarios (Admin)":
                         try:
                             conn = get_db_connection()
                             c = conn.cursor()
-                            # Evitar quedarse sin administradores activos
                             if ru['role'] == "admin" and (e_role != "admin" or e_status.lower() in STATUS_BLOQUEADOS):
                                 c.execute("SELECT COUNT(*) FROM users WHERE role = 'admin' AND id <> %s AND LOWER(COALESCE(status, 'active')) <> ALL(%s)",
                                           (sel_uid, list(STATUS_BLOQUEADOS)))
@@ -4545,6 +4440,7 @@ elif selected_menu == "👤 Control de Usuarios (Admin)":
                                           (e_name.strip(), e_email.strip(), e_role, e_status, asig_nuevo, sel_uid))
                             conn.commit()
                             conn.close()
+                            st.cache_data.clear()
                             st.success(f"✅ Usuario @{ru['username']} actualizado.")
                             st.rerun()
                         except Exception as err:
@@ -4554,7 +4450,6 @@ elif selected_menu == "👤 Control de Usuarios (Admin)":
                                 pass
                             st.error(f"❌ Error al actualizar el usuario: {err}")
 
-    # ---------- CREAR ----------
     with t_new_u:
         with st.form("form_new_user"):
             n1, n2 = st.columns(2)
@@ -4594,6 +4489,7 @@ elif selected_menu == "👤 Control de Usuarios (Admin)":
                               n_role, "all" if n_todas else ",".join(n_emps), datetime.now().isoformat()))
                         conn.commit()
                         conn.close()
+                        st.cache_data.clear()
                         st.success(f"✅ Usuario @{usuario_nuevo} creado.")
                         st.rerun()
                     except Exception as err:
@@ -4609,17 +4505,13 @@ elif selected_menu == "👤 Control de Usuarios (Admin)":
 elif selected_menu == "🏢 Gestión de Empresas (Admin)":
     if not is_admin: st.error("Acceso restringido."); st.stop()
     st.title("🏢 Gestión de Empresas")
-    conn = get_db_connection()
-    df_e = pd.read_sql_query("SELECT id, nombre, nit, regimen_isr FROM empresas ORDER BY nombre", conn)
+    df_e = pd.read_sql_query("SELECT id, nombre, nit, regimen_isr FROM empresas ORDER BY nombre", get_engine())
     if not df_e.empty:
         df_e = df_e.rename(columns={
             'nombre': 'Razón Social',
             'nit': 'NIT',
             'regimen_isr': 'Régimen ISR'
         })
-    conn.close()
-
-    if not df_e.empty:
         st.dataframe(df_e, use_container_width=True)
 
     with st.expander("➕ Registrar Nueva Empresa"):
@@ -4637,5 +4529,6 @@ elif selected_menu == "🏢 Gestión de Empresas (Admin)":
                         VALUES (%s, %s, %s, 'Guatemala', '', %s, 'General', %s)
                     """, (emp_uid, nom_emp.strip(), nit_emp.strip().upper(), reg_emp, datetime.now().isoformat()))
                     conn.commit(); conn.close()
+                    st.cache_data.clear()
                     sembrar_nomenclatura_inicial(emp_uid)
                     st.success("Empresa creada y configurada exitosamente."); st.rerun()
