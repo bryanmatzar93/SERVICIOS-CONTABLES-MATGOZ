@@ -3986,7 +3986,7 @@ elif selected_menu == "📦 Control de Inventarios (Kárdex)":
                 edit_pdesc = ce2.text_input("Descripción del Producto *", value=str(row_prod['descripcion']), key=f"edit_prod_desc_{prod_id_edit}")
 
                 ce3, ce4, ce5 = st.columns(3)
-                edit_pexi = ce3.number_input("Existencia:", min_value=0.0, step=0.01, format="%.2f", value=float(row_prod.get('existencia', 0.0) or 0.0), key=f"edit_prod_exi_{prod_id_edit}")
+                edit_pexi = ce3.number_input("Existencia:", step=0.01, format="%.2f", value=float(row_prod.get('existencia', 0.0) or 0.0), key=f"edit_prod_exi_{prod_id_edit}")
                 edit_pcost = ce4.number_input("Costo Promedio (Q):", min_value=0.0, step=10.0, format="%.2f", value=float(row_prod.get('costo_promedio', 0.0) or 0.0), key=f"edit_prod_cost_{prod_id_edit}")
                 edit_pprec = ce5.number_input("Precio Venta Ref. (Q):", min_value=0.0, step=10.0, format="%.2f", value=float(row_prod.get('precio_venta', 0.0) or 0.0), key=f"edit_prod_prec_{prod_id_edit}")
 
