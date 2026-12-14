@@ -3513,7 +3513,8 @@ elif selected_menu in ["📈 Factura de Ventas", "📈 Facturación de Ventas"]:
                             st.error(f"No se pudo eliminar (no se modificó nada): {err}")
         else:
             st.info("No hay facturas de ventas registradas en esta empresa.")
-with t_conciliar_v:
+
+    with t_conciliar_v:
         ui_conciliacion_inventario(selected_emp_id, pfx="vconc")
 
 # ==========================================
