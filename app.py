@@ -4153,7 +4153,7 @@ elif selected_menu == "📦 Control de Inventarios (Kárdex)":
                 if fid_final_f:
                     st.markdown("---")
                     panel_detalle_factura(str(fid_final_f), "kf", selected_emp_id)
-with t_conc:
+    with t_conc:
         if selected_emp_id:
             ui_conciliacion_inventario(selected_emp_id, pfx="kconc")
         else:
