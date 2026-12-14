@@ -657,13 +657,17 @@ def cargar_dte_ui(titulo, key):
     return pre, sig
 
 @st.cache_data(ttl=120, show_spinner=False)
-def leer_productos():
-    cols = ["id", "codigo", "descripcion", "existencia", "costo_promedio"]
+def leer_productos(empresa_id=None):
+    cols = ["id", "codigo", "descripcion", "existencia", "costo_promedio", "precio_venta"]
     try:
-        return pd.read_sql_query(
-            "SELECT id, codigo, descripcion, existencia, costo_promedio FROM productos ORDER BY codigo ASC",
+        df = pd.read_sql_query(
+            "SELECT id, codigo, descripcion, existencia, costo_promedio, precio_venta FROM productos ORDER BY codigo ASC",
             get_engine()
         )
+        for col in ("existencia", "costo_promedio", "precio_venta"):
+            if col in df.columns:
+                df[col] = pd.to_numeric(df[col], errors="coerce").fillna(0.0)
+        return df
     except Exception:
         return pd.DataFrame(columns=cols)
 
@@ -935,19 +939,295 @@ def revertir_linea_kardex(c, pid, cant, costo, mov=None, tipo="ANULA ENTRADA"):
     c.execute("UPDATE productos SET existencia = %s, costo_promedio = %s WHERE id = %s", (ex_n, co_n, pid))
     registrar_mov_kardex(c, mov, pid, tipo, cant, costo, ex_n, co_n)
 
-def aplicar_salida_kardex(c, pid, cant, mov=None, tipo="SALIDA"):
-    """Descarga existencias al costo promedio vigente. Devuelve el costo total de la salida."""
-    c.execute("SELECT existencia, costo_promedio FROM productos WHERE id = %s", (pid,))
+def _costo_respaldo_compras(c, pid, empresa_id=None):
+    """Calcula el costo promedio desde compras grabadas si el producto tiene costo_promedio en 0."""
+    try:
+        if empresa_id:
+            c.execute("""
+                SELECT COALESCE(SUM(fi.costo_total), 0), COALESCE(SUM(fi.cantidad), 0)
+                FROM factura_items fi JOIN facturas f ON f.id = fi.factura_id
+                WHERE fi.producto_id = %s AND fi.empresa_id = %s AND f.tipo = 'COMPRA'
+            """, (str(pid), str(empresa_id)))
+        else:
+            c.execute("""
+                SELECT COALESCE(SUM(fi.costo_total), 0), COALESCE(SUM(fi.cantidad), 0)
+                FROM factura_items fi JOIN facturas f ON f.id = fi.factura_id
+                WHERE fi.producto_id = %s AND f.tipo = 'COMPRA'
+            """, (str(pid),))
+        row = c.fetchone()
+        if row and float(row[1] or 0) > 0:
+            return round(float(row[0] or 0) / float(row[1]), 4)
+    except Exception:
+        pass
+    return 0.0
+
+def aplicar_salida_kardex(c, pid, cant, mov=None, tipo="SALIDA", empresa_id=None):
+    """Descarga existencias al costo promedio vigente (o respaldo de compras). Devuelve el costo total de la salida."""
+    c.execute("SELECT existencia, costo_promedio FROM productos WHERE CAST(id AS TEXT) = %s", (str(pid),))
     r = c.fetchone()
     if not r:
         raise ValueError("Un producto de la venta ya no existe en el catálogo del Kárdex.")
     ex, co = float(r[0] or 0), float(r[1] or 0)
+    if co <= 0:
+        co = _costo_respaldo_compras(c, pid, empresa_id or (mov.get("empresa_id") if mov else None))
+        if co > 0:
+            c.execute("UPDATE productos SET costo_promedio = %s WHERE CAST(id AS TEXT) = %s", (co, str(pid)))
     cant = float(cant or 0)
     costo = round(cant * co, 2)
     nuevo = ex - cant
-    c.execute("UPDATE productos SET existencia = %s WHERE id = %s", (nuevo, pid))
+    c.execute("UPDATE productos SET existencia = %s WHERE CAST(id AS TEXT) = %s", (nuevo, str(pid)))
     registrar_mov_kardex(c, mov, pid, tipo, cant, costo, nuevo, co)
     return costo
+
+def obtener_diagnostico_conciliacion(empresa_id):
+    """Devuelve: (compras_sin_kardex, ventas_sin_kardex, ventas_con_costo_cero)."""
+    emp = str(empresa_id)
+    engine = get_engine()
+    if not st.session_state.get("schema_items"):
+        vacio = pd.DataFrame()
+        return vacio, vacio, vacio
+    df_c_sin = pd.read_sql_query("""
+        SELECT f.id, f.fecha AS "Fecha", f.numero_factura AS "No. Factura", f.tercero_nombre AS "Proveedor",
+               f.subtotal AS "Base sin IVA (Q)", f.total AS "Total (Q)", f.cuenta_nomenclatura AS "Cuenta"
+        FROM facturas f
+        WHERE f.empresa_id = %s AND f.tipo = 'COMPRA'
+          AND NOT EXISTS (SELECT 1 FROM factura_items fi WHERE fi.factura_id = f.id AND fi.empresa_id = %s)
+        ORDER BY f.fecha ASC
+    """, engine, params=(emp, emp))
+    df_v_sin = pd.read_sql_query("""
+        SELECT f.id, f.fecha AS "Fecha", f.numero_factura AS "No. DTE", f.tercero_nombre AS "Cliente",
+               f.subtotal AS "Base sin IVA (Q)", f.total AS "Total (Q)", f.descripcion AS "Descripción",
+               f.cuenta_nomenclatura AS "Cuenta"
+        FROM facturas f
+        WHERE f.empresa_id = %s AND f.tipo = 'VENTA'
+          AND NOT EXISTS (SELECT 1 FROM factura_items fi WHERE fi.factura_id = f.id AND fi.empresa_id = %s)
+        ORDER BY f.fecha ASC
+    """, engine, params=(emp, emp))
+    df_v_cero = pd.read_sql_query("""
+        SELECT f.id, f.fecha AS "Fecha", f.numero_factura AS "No. DTE", f.tercero_nombre AS "Cliente",
+               f.subtotal AS "Base sin IVA (Q)", COALESCE(SUM(fi.costo_total), 0) AS "Costo Actual (Q)"
+        FROM facturas f
+        JOIN factura_items fi ON fi.factura_id = f.id AND fi.empresa_id = f.empresa_id
+        WHERE f.empresa_id = %s AND f.tipo = 'VENTA'
+        GROUP BY f.id, f.fecha, f.numero_factura, f.tercero_nombre, f.subtotal
+        HAVING COALESCE(SUM(fi.costo_total), 0) <= 0
+        ORDER BY f.fecha ASC
+    """, engine, params=(emp,))
+    return df_c_sin, df_v_sin, df_v_cero
+
+def ejecutar_conciliacion_kardex(empresa_id, now_str):
+    """Recalcula todo el Kárdex cronológicamente desde compras y ventas grabadas y asienta el Costo de Ventas real."""
+    emp = str(empresa_id)
+    conn = None
+    res = {"productos_recalculados": 0, "ventas_costeadas": 0, "costo_ventas_total": 0.0}
+    try:
+        conn = get_db_connection()
+        c = conn.cursor()
+
+        # 1. Leer todos los movimientos de factura_items ordenados cronológicamente
+        c.execute("""
+            SELECT fi.id, fi.factura_id, fi.producto_id, fi.cantidad, fi.costo_total,
+                   f.tipo, f.fecha, f.numero_factura, f.tercero_nombre, f.subtotal
+            FROM factura_items fi
+            JOIN facturas f ON f.id = fi.factura_id AND f.empresa_id = fi.empresa_id
+            WHERE fi.empresa_id = %s
+            ORDER BY f.fecha ASC, f.created_at ASC, fi.created_at ASC
+        """, (emp,))
+        movs = c.fetchall()
+
+        # 2. Reiniciar estado de productos involucrados y reconstruir existencias + costo promedio
+        pids = sorted({str(m[2]) for m in movs if m[2]})
+        estado_prod = {}
+        for pid in pids:
+            c.execute("SELECT existencia, costo_promedio FROM productos WHERE CAST(id AS TEXT) = %s", (pid,))
+            r_p = c.fetchone()
+            if r_p:
+                estado_prod[pid] = {"ex": 0.0, "cp": 0.0}
+
+        costos_por_venta = {}
+        for item_id, fac_id, pid_raw, cant_raw, cst_raw, tipo_f, fecha_f, num_f, ter_f, sub_f in movs:
+            pid = str(pid_raw)
+            if pid not in estado_prod:
+                continue
+            cant = float(cant_raw or 0.0)
+            cst = float(cst_raw or 0.0)
+            if tipo_f == "COMPRA":
+                ex_ant = estado_prod[pid]["ex"]
+                cp_ant = estado_prod[pid]["cp"]
+                ex_n = ex_ant + cant
+                cp_n = round(((ex_ant * cp_ant) + cst) / ex_n, 2) if ex_n > 0 else (round(cst / cant, 2) if cant > 0 else cp_ant)
+                estado_prod[pid]["ex"] = ex_n
+                estado_prod[pid]["cp"] = cp_n
+            elif tipo_f == "VENTA":
+                cp_vig = estado_prod[pid]["cp"]
+                costo_salida = round(cant * cp_vig, 2)
+                estado_prod[pid]["ex"] = estado_prod[pid]["ex"] - cant
+                c.execute("UPDATE factura_items SET costo_total = %s WHERE id = %s", (costo_salida, item_id))
+                info_v = costos_por_venta.setdefault(fac_id, {"fecha": fecha_f, "num": num_f, "cli": ter_f, "costo": 0.0})
+                info_v["costo"] = round(info_v["costo"] + costo_salida, 2)
+
+        for pid, st_p in estado_prod.items():
+            c.execute("UPDATE productos SET existencia = %s, costo_promedio = %s WHERE CAST(id AS TEXT) = %s",
+                      (st_p["ex"], st_p["cp"], pid))
+            res["productos_recalculados"] += 1
+
+        # 3. Reemplazar asientos de Costo de Ventas en Libro Diario con el costo real calculado
+        for fac_id, info_v in costos_por_venta.items():
+            num_s = str(info_v["num"]).strip()
+            cli_s = str(info_v["cli"]).strip()
+            glosa_cv = glosa_costo_venta(num_s, cli_s)
+            c.execute("DELETE FROM libro_diario WHERE empresa_id = %s AND referencia_id = %s AND concepto = %s",
+                      (emp, num_s, glosa_cv))
+            if info_v["costo"] > 0:
+                registrar_costo_venta(c, emp, info_v["fecha"], num_s, cli_s, info_v["costo"], now_str)
+                res["ventas_costeadas"] += 1
+                res["costo_ventas_total"] = round(res["costo_ventas_total"] + info_v["costo"], 2)
+
+        conn.commit()
+        conn.close()
+        st.cache_data.clear()
+        return res
+    except Exception:
+        try:
+            if conn:
+                conn.rollback()
+                conn.close()
+        except Exception:
+            pass
+        raise
+
+def ui_conciliacion_inventario(empresa_id, pfx="conc"):
+    """Panel completo para diagnosticar facturas faltantes, agregarlas al inventario y recalcular costo de ventas."""
+    st.subheader("🔄 Conciliación de Inventario y Costo de Ventas")
+    st.caption("Detecta facturas de compra o venta grabadas sin artículos en el Kárdex, permite vincularlas en lote y recalcula el Costo de Ventas (Ventas − Costo de Compra).")
+
+    if st.session_state.get(f"{pfx}_flash"):
+        st.success(st.session_state.pop(f"{pfx}_flash"))
+
+    df_c_sin, df_v_sin, df_v_cero = obtener_diagnostico_conciliacion(empresa_id)
+    productos_cat = leer_productos(empresa_id)
+
+    m1, m2, m3 = st.columns(3)
+    m1.metric("Compras sin vincular al Kárdex", len(df_c_sin))
+    m2.metric("Ventas sin vincular al Kárdex", len(df_v_sin))
+    m3.metric("Ventas con Costo en Q 0.00", len(df_v_cero))
+
+    if st.button("⚡ Conciliar Todo el Kárdex y Recalcular Costo de Ventas", type="primary", key=f"{pfx}_btn_recalc"):
+        try:
+            r_c = ejecutar_conciliacion_kardex(empresa_id, datetime.now().isoformat())
+            st.session_state[f"{pfx}_flash"] = (
+                f"✅ Conciliación completada: {r_c['productos_recalculados']} producto(s) recalculado(s), "
+                f"{r_c['ventas_costeadas']} venta(s) con costo asentado · Costo de Ventas total: Q {r_c['costo_ventas_total']:,.2f}."
+            )
+            st.rerun()
+        except Exception as err:
+            st.error(f"❌ Error durante la conciliación: {err}")
+
+    st.markdown("---")
+    tab_c_falt, tab_v_falt, tab_v_0 = st.tabs([
+        f"🛒 Facturas de Compra Faltantes ({len(df_c_sin)})",
+        f"📈 Facturas de Venta Faltantes ({len(df_v_sin)})",
+        f"⚠️ Ventas sin Costo Calculado ({len(df_v_cero)})"
+    ])
+
+    with tab_c_falt:
+        if df_c_sin.empty:
+            st.success("Todas las facturas de compra tienen artículos vinculados en el Kárdex.")
+        else:
+            st.warning("Estas facturas de compra aún no están vinculadas al Kárdex (por eso el costo promedio de tus productos puede estar en Q 0.00):")
+            st.dataframe(df_c_sin.drop(columns=["id"]), use_container_width=True)
+            if productos_cat.empty:
+                st.info("Primero crea al menos un producto en el catálogo del Kárdex.")
+            else:
+                dict_prods = {f"[{r['codigo']}] {r['descripcion']}": r['id'] for _, r in productos_cat.iterrows()}
+                st.markdown("**Asignación rápida de compras al inventario:**")
+                sel_c_ids = st.multiselect(
+                    "Selecciona las facturas de compra que corresponden a mercadería:",
+                    df_c_sin["id"].tolist(),
+                    format_func=lambda x: f"{df_c_sin[df_c_sin['id']==x]['Fecha'].values[0]} · Fac {df_c_sin[df_c_sin['id']==x]['No. Factura'].values[0]} · {df_c_sin[df_c_sin['id']==x]['Proveedor'].values[0]} · Base Q{float(df_c_sin[df_c_sin['id']==x]['Base sin IVA (Q)'].values[0]):,.2f}",
+                    key=f"{pfx}_ms_comp"
+                )
+                c_p1, c_p2 = st.columns([2, 1])
+                prod_c_lbl = c_p1.selectbox("Producto del Kárdex a alimentar:", list(dict_prods.keys()), key=f"{pfx}_prod_c")
+                cant_c_lote = c_p2.number_input("Cantidad por factura (o total si es 1):", min_value=0.01, value=1.0, step=1.0, key=f"{pfx}_cant_c")
+                if st.button("📥 Agregar compras seleccionadas al inventario y recalcular", key=f"{pfx}_add_comp") and sel_c_ids:
+                    conn = None
+                    try:
+                        conn = get_db_connection()
+                        c = conn.cursor()
+                        now_k = datetime.now().isoformat()
+                        pid_c = dict_prods[prod_c_lbl]
+                        lbl_c = prod_c_lbl
+                        for fid in sel_c_ids:
+                            r_f = df_c_sin[df_c_sin["id"] == fid].iloc[0]
+                            base_c = float(r_f["Base sin IVA (Q)"] or 0.0)
+                            lin_tmp = {"pid": pid_c, "label": lbl_c, "cant": float(cant_c_lote)}
+                            insertar_item_factura(c, fid, empresa_id, lin_tmp, base_c, now_k)
+                        conn.commit()
+                        conn.close()
+                        ejecutar_conciliacion_kardex(empresa_id, now_k)
+                        st.session_state[f"{pfx}_flash"] = f"✅ {len(sel_c_ids)} compra(s) agregada(s) al inventario y costo promedio recalculado."
+                        st.rerun()
+                    except Exception as err:
+                        if conn:
+                            try:
+                                conn.rollback(); conn.close()
+                            except Exception:
+                                pass
+                        st.error(f"❌ Error al vincular compras: {err}")
+
+    with tab_v_falt:
+        if df_v_sin.empty:
+            st.success("Todas las facturas de venta tienen artículos vinculados en el Kárdex.")
+        else:
+            st.warning("Estas facturas de venta no tienen artículos vinculados (no rebajan inventario ni generan Costo de Ventas):")
+            st.dataframe(df_v_sin.drop(columns=["id"]), use_container_width=True)
+            if productos_cat.empty:
+                st.info("Primero crea al menos un producto en el catálogo del Kárdex.")
+            else:
+                dict_prods_v = {f"[{r['codigo']}] {r['descripcion']} (Costo Q{num_seguro(r['costo_promedio']):,.2f})": r['id'] for _, r in productos_cat.iterrows()}
+                st.markdown("**Asignación rápida de ventas al inventario:**")
+                sel_v_ids = st.multiselect(
+                    "Selecciona las facturas de venta que corresponden a mercadería:",
+                    df_v_sin["id"].tolist(),
+                    format_func=lambda x: f"{df_v_sin[df_v_sin['id']==x]['Fecha'].values[0]} · DTE {df_v_sin[df_v_sin['id']==x]['No. DTE'].values[0]} · {df_v_sin[df_v_sin['id']==x]['Cliente'].values[0]} · Base Q{float(df_v_sin[df_v_sin['id']==x]['Base sin IVA (Q)'].values[0]):,.2f}",
+                    key=f"{pfx}_ms_vent"
+                )
+                v_p1, v_p2 = st.columns([2, 1])
+                prod_v_lbl = v_p1.selectbox("Producto vendido del Kárdex:", list(dict_prods_v.keys()), key=f"{pfx}_prod_v")
+                cant_v_lote = v_p2.number_input("Cantidad vendida por factura:", min_value=0.01, value=1.0, step=1.0, key=f"{pfx}_cant_v")
+                if st.button("📤 Descargar ventas seleccionadas del inventario y asentar Costo de Ventas", key=f"{pfx}_add_vent") and sel_v_ids:
+                    conn = None
+                    try:
+                        conn = get_db_connection()
+                        c = conn.cursor()
+                        now_k = datetime.now().isoformat()
+                        pid_v = dict_prods_v[prod_v_lbl]
+                        lbl_v = prod_v_lbl.split(" (Costo Q")[0]
+                        for fid in sel_v_ids:
+                            r_f = df_v_sin[df_v_sin["id"] == fid].iloc[0]
+                            base_v = float(r_f["Base sin IVA (Q)"] or 0.0)
+                            lin_tmp = {"pid": pid_v, "label": lbl_v, "cant": float(cant_v_lote)}
+                            insertar_item_factura(c, fid, empresa_id, lin_tmp, 0.0, now_k, precio_total=base_v)
+                        conn.commit()
+                        conn.close()
+                        ejecutar_conciliacion_kardex(empresa_id, now_k)
+                        st.session_state[f"{pfx}_flash"] = f"✅ {len(sel_v_ids)} venta(s) conciliada(s) con el inventario y Costo de Ventas actualizado."
+                        st.rerun()
+                    except Exception as err:
+                        if conn:
+                            try:
+                                conn.rollback(); conn.close()
+                            except Exception:
+                                pass
+                        st.error(f"❌ Error al vincular ventas: {err}")
+
+    with tab_v_0:
+        if df_v_cero.empty:
+            st.success("Todas las ventas vinculadas al Kárdex tienen su Costo de Ventas calculado.")
+        else:
+            st.info("Estas ventas ya tienen producto asignado, pero se registraron cuando el costo promedio era Q 0.00. Vincula sus facturas de compra en la primera pestaña y presiona **⚡ Conciliar Todo el Kárdex**.")
+            st.dataframe(df_v_cero.drop(columns=["id"]), use_container_width=True)
 
 def insertar_item_factura(c, factura_id, empresa_id, lin, costo, now_str, precio_total=None):
     """Guarda la línea de producto de una factura (compra o venta) en factura_items."""
@@ -2752,7 +3032,11 @@ elif selected_menu in ["📈 Factura de Ventas", "📈 Facturación de Ventas"]:
     opciones_debe = [f"{r[0]} - {r[1]}" for r in cuentas_cobro]
     productos_v = leer_productos()
 
-    t_emitir, t_historial = st.tabs(["➕ Emitir Factura de Venta", "📋 Modificar / Corregir Factura"])
+    t_emitir, t_historial, t_conciliar_v = st.tabs([
+        "➕ Emitir Factura de Venta",
+        "📋 Modificar / Corregir Factura",
+        "🔄 Conciliar Inventario / Costo de Ventas"
+    ])
 
     with t_emitir:
         if st.session_state.get("v_flash"):
@@ -2880,7 +3164,28 @@ elif selected_menu in ["📈 Factura de Ventas", "📈 Facturación de Ventas"]:
         permitir_neg = False
         faltantes_stock = []
         if es_bien and lineas_v:
-            mapa_prod = {str(r['id']): (num_seguro(r['existencia']), num_seguro(r['costo_promedio'])) for _, r in productos_v.iterrows()}
+            costos_hist_compra = {}
+            try:
+                df_ch = pd.read_sql_query("""
+                    SELECT fi.producto_id, SUM(fi.cantidad) AS cant, SUM(fi.costo_total) AS cst
+                    FROM factura_items fi JOIN facturas f ON f.id = fi.factura_id
+                    WHERE fi.empresa_id = %s AND f.tipo = 'COMPRA'
+                    GROUP BY fi.producto_id
+                """, get_engine(), params=(str(selected_emp_id),))
+                for _, rch in df_ch.iterrows():
+                    if float(rch["cant"] or 0) > 0:
+                        costos_hist_compra[str(rch["producto_id"])] = round(float(rch["cst"] or 0) / float(rch["cant"]), 4)
+            except Exception:
+                pass
+
+            mapa_prod = {}
+            for _, r in productos_v.iterrows():
+                pid_r = str(r['id'])
+                co_r = num_seguro(r['costo_promedio'])
+                if co_r <= 0:
+                    co_r = costos_hist_compra.get(pid_r, 0.0)
+                mapa_prod[pid_r] = (num_seguro(r['existencia']), co_r)
+
             requerido = {}
             filas_costo = []
             for lin in lineas_v:
@@ -2892,6 +3197,8 @@ elif selected_menu in ["📈 Factura de Ventas", "📈 Facturación de Ventas"]:
             costo_estimado = round(costo_estimado, 2)
             st.markdown("**Costo de ventas (al costo promedio del Kárdex):**")
             st.dataframe(pd.DataFrame(filas_costo), use_container_width=True)
+            if costo_estimado <= 0:
+                st.warning("⚠️ El costo promedio de estos artículos está en Q 0.00. Si ya registraste facturas de compra, usa la pestaña **🔄 Conciliar Inventario / Costo de Ventas** para vincularlas.")
             faltantes_stock = [f"{lin['label']}: pides {requerido[str(lin['pid'])]:,.2f} y hay {mapa_prod.get(str(lin['pid']), (0.0, 0.0))[0]:,.2f}"
                                for lin in lineas_v if requerido[str(lin["pid"])] > mapa_prod.get(str(lin["pid"]), (0.0, 0.0))[0] + 1e-9]
             if faltantes_stock:
@@ -2970,7 +3277,7 @@ elif selected_menu in ["📈 Factura de Ventas", "📈 Facturación de Ventas"]:
                     if es_bien and lineas_v:
                         mov_v = mk_mov(selected_emp_id, fecha_fac, fac_id, num_s, f"Venta {num_s} - {cli_s}")
                         for lin in lineas_v:
-                            costo_lin = aplicar_salida_kardex(c, lin["pid"], lin["cant"], mov_v, tipo="SALIDA")
+                            costo_lin = aplicar_salida_kardex(c, lin["pid"], lin["cant"], mov_v, tipo="SALIDA", empresa_id=selected_emp_id)
                             costo_real += costo_lin
                             insertar_item_factura(c, fac_id, selected_emp_id, lin, costo_lin, now_str, precio_total=lin["total"])
                             n_art += 1
@@ -3206,6 +3513,8 @@ elif selected_menu in ["📈 Factura de Ventas", "📈 Facturación de Ventas"]:
                             st.error(f"No se pudo eliminar (no se modificó nada): {err}")
         else:
             st.info("No hay facturas de ventas registradas en esta empresa.")
+with t_conciliar_v:
+        ui_conciliacion_inventario(selected_emp_id, pfx="vconc")
 
 # ==========================================
 # 4. DESPENSA FAMILIAR (COCINA)
@@ -3585,8 +3894,13 @@ elif selected_menu == "📦 Control de Inventarios (Kárdex)":
     else:
         st.info("No hay productos registrados en el catálogo.")
 
-    t_crear_p, t_editar_p, t_bit, t_fac = st.tabs(["➕ Crear Nuevo Producto", "✏️ Modificar / Editar Producto",
-                                                   "📜 Bitácora por Producto", "🧾 Facturas e Inventario"])
+    t_crear_p, t_editar_p, t_bit, t_fac, t_conc = st.tabs([
+        "➕ Crear Nuevo Producto",
+        "✏️ Modificar / Editar Producto",
+        "📜 Bitácora por Producto",
+        "🧾 Facturas e Inventario",
+        "🔄 Conciliar Inventario / Costo de Ventas"
+    ])
 
     with t_crear_p:
         prox_cod = "1"
@@ -3838,6 +4152,11 @@ elif selected_menu == "📦 Control de Inventarios (Kárdex)":
                 if fid_final_f:
                     st.markdown("---")
                     panel_detalle_factura(str(fid_final_f), "kf", selected_emp_id)
+with t_conc:
+        if selected_emp_id:
+            ui_conciliacion_inventario(selected_emp_id, pfx="kconc")
+        else:
+            st.warning("Selecciona una empresa activa en la barra lateral para conciliar su inventario.")
 
 # ==========================================
 # 9. LIBRO DE COMPRAS (SAT)
@@ -4186,6 +4505,11 @@ elif selected_menu == "📉 Estado de Resultados":
         df_er["total_mov"] = pd.to_numeric(df_er["total_mov"], errors="coerce").fillna(0.0)
         df_er["seccion"] = [seccion_er(c_, t_) for c_, t_ in zip(df_er["codigo"], df_er["tipo"])]
         regimen_er = selected_empresa_info[3]
+
+        if (df_er["seccion"] == "COS").sum() == 0:
+            _, df_v_pend, df_v_cero = obtener_diagnostico_conciliacion(selected_emp_id)
+            if not df_v_pend.empty or not df_v_cero.empty:
+                st.warning(f"⚠️ El **Costo de Ventas** aparece en Q 0.00 porque hay **{len(df_v_pend)} venta(s) sin descargar del Kárdex** y **{len(df_v_cero)} venta(s) con costo sin calcular**. Ve a **Kárdex → 🔄 Conciliar Inventario / Costo de Ventas** para actualizarlo.")
 
         if modo_er == "🌐 Histórico Acumulado (Mes a Mes)":
             cols_meses = sorted(meses_nombres.keys())
