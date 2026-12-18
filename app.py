@@ -980,7 +980,7 @@ def aplicar_salida_kardex(c, pid, cant, mov=None, tipo="SALIDA", empresa_id=None
     return costo
 
 def obtener_diagnostico_conciliacion(empresa_id):
-    """Devuelve: (compras_sin_kardex, ventas_sin_kardex, ventas_con_costo_cero)."""
+    """Devuelve: (compras_sin_kardex, ventas_sin_kardex, ventas_con_costo_cero), excluyendo facturas de Servicios."""
     emp = str(empresa_id)
     engine = get_engine()
     if not st.session_state.get("schema_items"):
@@ -991,6 +991,8 @@ def obtener_diagnostico_conciliacion(empresa_id):
                f.subtotal AS "Base sin IVA (Q)", f.total AS "Total (Q)", f.cuenta_nomenclatura AS "Cuenta"
         FROM facturas f
         WHERE f.empresa_id = %s AND f.tipo = 'COMPRA'
+          AND COALESCE(f.descripcion, '') NOT ILIKE '%%Servicio%%'
+          AND COALESCE(f.cuenta_nomenclatura, '') NOT LIKE '6.%%'
           AND NOT EXISTS (SELECT 1 FROM factura_items fi WHERE fi.factura_id = f.id AND fi.empresa_id = %s)
         ORDER BY f.fecha ASC
     """, engine, params=(emp, emp))
@@ -1000,6 +1002,10 @@ def obtener_diagnostico_conciliacion(empresa_id):
                f.cuenta_nomenclatura AS "Cuenta"
         FROM facturas f
         WHERE f.empresa_id = %s AND f.tipo = 'VENTA'
+          AND COALESCE(f.descripcion, '') NOT ILIKE '%%Servicio%%'
+          AND COALESCE(f.descripcion, '') NOT ILIKE '%%Transporte%%'
+          AND COALESCE(f.cuenta_nomenclatura, '') NOT LIKE '4.1.01.02%%'
+          AND COALESCE(f.cuenta_nomenclatura, '') NOT LIKE '4.1.01.03%%'
           AND NOT EXISTS (SELECT 1 FROM factura_items fi WHERE fi.factura_id = f.id AND fi.empresa_id = %s)
         ORDER BY f.fecha ASC
     """, engine, params=(emp, emp))
@@ -1014,7 +1020,6 @@ def obtener_diagnostico_conciliacion(empresa_id):
         ORDER BY f.fecha ASC
     """, engine, params=(emp,))
     return df_c_sin, df_v_sin, df_v_cero
-
 def ejecutar_conciliacion_kardex(empresa_id, now_str):
     """Recalcula todo el Kárdex cronológicamente desde compras y ventas grabadas y asienta el Costo de Ventas real."""
     emp = str(empresa_id)
@@ -2353,7 +2358,8 @@ with st.sidebar:
         "📊 Resumen General",
         "🛒 Factura de Compras",
         "📈 Factura de Ventas",
-        "🏠 Despensa Familiar (Cocina)",
+        "🏦 Control de Bancos",
+        "✍️ Partidas Contables (Manuales)",
         "👥 Directorio Terceros (Clientes/Proveedores)",
         "💳 Cuentas por Pagar (Proveedores)",
         "💰 Cuentas por Cobrar (Clientes)",
@@ -3518,93 +3524,331 @@ elif selected_menu in ["📈 Factura de Ventas", "📈 Facturación de Ventas"]:
         ui_conciliacion_inventario(selected_emp_id, pfx="vconc")
 
 # ==========================================
-# 4. DESPENSA FAMILIAR (COCINA)
+# 4A. CONTROL DE BANCOS
 # ==========================================
-elif selected_menu == "🏠 Despensa Familiar (Cocina)":
-    st.title("🏠 Control de Despensa Familiar y Cocina")
+elif selected_menu == "🏦 Control de Bancos":
+    if not selected_emp_id:
+        st.stop()
+    st.title(f"🏦 Control de Bancos y Movimientos — {selected_empresa_info[1]}")
+
     conn = get_db_connection()
     c = conn.cursor()
     c.execute("""
-        CREATE TABLE IF NOT EXISTS despensa_articulos (
-            id TEXT PRIMARY KEY, nombre TEXT NOT NULL, categoria TEXT NOT NULL,
-            unidad TEXT NOT NULL, stock_actual NUMERIC DEFAULT 0, stock_minimo NUMERIC DEFAULT 1,
-            costo_referencial NUMERIC DEFAULT 0, created_at TEXT
+        CREATE TABLE IF NOT EXISTS cuentas_bancarias (
+            id TEXT PRIMARY KEY,
+            empresa_id TEXT NOT NULL,
+            banco TEXT NOT NULL,
+            numero_cuenta TEXT NOT NULL,
+            tipo_cuenta TEXT NOT NULL,
+            moneda TEXT DEFAULT 'GTQ',
+            cuenta_contable TEXT DEFAULT '1.1.01.02 - Bancos',
+            saldo_inicial NUMERIC DEFAULT 0,
+            saldo_actual NUMERIC DEFAULT 0,
+            created_at TEXT
         );
     """)
     c.execute("""
-        CREATE TABLE IF NOT EXISTS despensa_movimientos (
-            id TEXT PRIMARY KEY, articulo_id TEXT NOT NULL, fecha DATE NOT NULL,
-            tipo TEXT NOT NULL, cantidad NUMERIC NOT NULL, observaciones TEXT,
-            usuario TEXT, created_at TEXT
+        CREATE TABLE IF NOT EXISTS movimientos_bancarios (
+            id TEXT PRIMARY KEY,
+            empresa_id TEXT NOT NULL,
+            cuenta_id TEXT NOT NULL,
+            fecha TEXT NOT NULL,
+            tipo TEXT NOT NULL,
+            referencia TEXT,
+            beneficiario TEXT,
+            concepto TEXT,
+            monto NUMERIC NOT NULL,
+            cuenta_contrapartida TEXT,
+            partida_no INTEGER,
+            usuario TEXT,
+            created_at TEXT
         );
     """)
     conn.commit()
     conn.close()
-    df_desp = pd.read_sql_query("SELECT id, nombre, categoria, unidad, stock_actual, stock_minimo FROM despensa_articulos ORDER BY categoria, nombre", get_engine())
-    if not df_desp.empty:
-        df_desp = df_desp.rename(columns={
-            'nombre': 'Artículo',
-            'categoria': 'Categoría',
-            'unidad': 'Unidad',
-            'stock_actual': 'Existencia',
-            'stock_minimo': 'Mínimo'
+
+    emp_str = str(selected_emp_id)
+    df_bancos = pd.read_sql_query(
+        "SELECT id, banco, numero_cuenta, tipo_cuenta, moneda, cuenta_contable, saldo_inicial, saldo_actual FROM cuentas_bancarias WHERE empresa_id = %s ORDER BY banco, numero_cuenta",
+        get_engine(), params=(emp_str,)
+    )
+    df_nom_b = pd.read_sql_query(
+        "SELECT codigo, nombre FROM nomenclatura WHERE empresa_id = %s ORDER BY codigo",
+        get_engine(), params=(emp_str,)
+    )
+    opciones_cta_b = [f"{r['codigo']} - {r['nombre']}" for _, r in df_nom_b.iterrows()] if not df_nom_b.empty else ["1.1.01.02 - Bancos"]
+    opciones_banco_cont = [x for x in opciones_cta_b if x.startswith("1.1.01")] or opciones_cta_b
+
+    if not df_bancos.empty:
+        for col_m in ("saldo_inicial", "saldo_actual"):
+            df_bancos[col_m] = pd.to_numeric(df_bancos[col_m], errors="coerce").fillna(0.0)
+        st.metric("Saldo Total en Bancos", f"Q {df_bancos['saldo_actual'].sum():,.2f}")
+        df_b_vista = df_bancos.drop(columns=["id"]).rename(columns={
+            "banco": "Banco", "numero_cuenta": "No. Cuenta", "tipo_cuenta": "Tipo",
+            "moneda": "Moneda", "cuenta_contable": "Cuenta Contable",
+            "saldo_inicial": "Saldo Inicial (Q)", "saldo_actual": "Saldo Actual (Q)"
         })
+        st.dataframe(df_b_vista, use_container_width=True)
+    else:
+        st.info("No hay cuentas bancarias registradas en esta empresa. Crea una en la pestaña '➕ Registrar Cuenta Bancaria'.")
 
-    t_desp1, t_desp2, t_desp3 = st.tabs(["📦 Inventario de Alimentos", "➕ Registrar Consumo", "🛒 Ingreso de Víveres"])
-    with t_desp1:
-        if not df_desp.empty:
-            st.dataframe(df_desp[['Artículo', 'Categoría', 'Unidad', 'Existencia', 'Mínimo']], use_container_width=True)
+    t_b_mov, t_b_hist, t_b_cta = st.tabs(["💸 Registrar Movimiento Bancario", "📜 Estado de Cuenta / Movimientos", "➕ Registrar Cuenta Bancaria"])
+
+    with t_b_mov:
+        if df_bancos.empty:
+            st.warning("Registra primero una cuenta bancaria.")
         else:
-            st.info("No hay alimentos en la despensa.")
+            if st.session_state.get("b_flash"):
+                st.success(st.session_state.pop("b_flash"))
+            dict_bancos = {
+                f"{r['banco']} — {r['numero_cuenta']} ({r['tipo_cuenta']}) · Saldo: Q {r['saldo_actual']:,.2f}": r['id']
+                for _, r in df_bancos.iterrows()
+            }
+            with st.form("form_mov_bancario"):
+                c1, c2, c3 = st.columns([2, 1, 1])
+                sel_b_lbl = c1.selectbox("Cuenta Bancaria *:", list(dict_bancos.keys()))
+                tipo_mov_b = c2.selectbox("Tipo de Movimiento *:", ["Depósito / Ingreso (+)", "Transferencia Recibida (+)", "Cheque Emitido (-)", "Transferencia Enviada (-)", "Nota de Débito / Comisión (-)", "Nota de Crédito / Intereses (+)"])
+                fecha_mov_b = c3.date_input("Fecha *:", value=hoy_gt())
 
-        with st.expander("➕ Agregar Nuevo Alimento"):
-            with st.form("form_nuevo_art_desp"):
-                c1, c2, c3 = st.columns(3)
-                nom_d = c1.text_input("Nombre del Alimento *")
-                cat_d = c2.selectbox("Categoría:", ["Granos y Abarrotes", "Carnes y Embutidos", "Lácteos y Huevos", "Frutas y Verduras", "Limpieza", "Otros"])
-                uni_d = c3.selectbox("Unidad:", ["Libras", "Unidades", "Bolsas", "Litros", "Docenas", "Cajas"])
-                c4, c5 = st.columns(2)
-                stk_ini = c4.number_input("Existencia Inicial:", min_value=0.0, step=1.0, value=0.0)
-                stk_min = c5.number_input("Stock Mínimo:", min_value=1.0, step=1.0, value=2.0)
-                if st.form_submit_button("Guardar en Despensa", type="primary"):
-                    if nom_d.strip():
+                c4, c5, c6 = st.columns(3)
+                ref_mov_b = c4.text_input("No. Boleta / Cheque / Transferencia *")
+                ben_mov_b = c5.text_input("Beneficiario / Depositante *")
+                monto_mov_b = c6.number_input("Monto (Q) *:", min_value=0.01, step=50.0, format="%.2f")
+
+                concepto_mov_b = st.text_input("Concepto / Descripción *")
+                asentar_b = st.checkbox("Asentar automáticamente en el Libro Diario", value=True)
+                cta_contra_b = st.selectbox("Cuenta Contrapartida (Libro Diario):", opciones_cta_b)
+
+                if st.form_submit_button("💾 Guardar Movimiento Bancario", type="primary"):
+                    if not ref_mov_b.strip() or not concepto_mov_b.strip() or monto_mov_b <= 0:
+                        st.error("Referencia, concepto y monto mayor a 0 son obligatorios.")
+                    else:
+                        conn = None
+                        try:
+                            conn = get_db_connection()
+                            c = conn.cursor()
+                            cta_id = dict_bancos[sel_b_lbl]
+                            row_b = df_bancos[df_bancos["id"] == cta_id].iloc[0]
+                            es_entrada = "(+)" in tipo_mov_b
+                            delta = float(monto_mov_b) if es_entrada else -float(monto_mov_b)
+                            nuevo_saldo = round(float(row_b["saldo_actual"]) + delta, 2)
+                            now_b = datetime.now().isoformat()
+
+                            p_no_b = None
+                            if asentar_b:
+                                c.execute("SELECT COALESCE(MAX(partida_no), 0) + 1 FROM libro_diario WHERE empresa_id = %s", (emp_str,))
+                                p_no_b = int(c.fetchone()[0])
+                                cod_b, nom_b = row_b["cuenta_contable"].split(" - ", 1) if " - " in str(row_b["cuenta_contable"]) else ("1.1.01.02", "Bancos")
+                                cod_cp, nom_cp = cta_contra_b.split(" - ", 1) if " - " in cta_contra_b else (cta_contra_b, cta_contra_b)
+                                glosa_b = f"{tipo_mov_b.split(' (')[0]} {ref_mov_b.strip()} ({row_b['banco']} {row_b['numero_cuenta']}) - {concepto_mov_b.strip()}"
+                                q_ld = "INSERT INTO libro_diario (empresa_id, partida_no, fecha, codigo_cuenta, nombre_cuenta, debe, haber, concepto, referencia_id, created_at) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)"
+                                if es_entrada:
+                                    c.execute(q_ld, (emp_str, p_no_b, str(fecha_mov_b), cod_b, nom_b, float(monto_mov_b), 0.0, glosa_b, ref_mov_b.strip(), now_b))
+                                    c.execute(q_ld, (emp_str, p_no_b, str(fecha_mov_b), cod_cp, nom_cp, 0.0, float(monto_mov_b), glosa_b, ref_mov_b.strip(), now_b))
+                                else:
+                                    c.execute(q_ld, (emp_str, p_no_b, str(fecha_mov_b), cod_cp, nom_cp, float(monto_mov_b), 0.0, glosa_b, ref_mov_b.strip(), now_b))
+                                    c.execute(q_ld, (emp_str, p_no_b, str(fecha_mov_b), cod_b, nom_b, 0.0, float(monto_mov_b), glosa_b, ref_mov_b.strip(), now_b))
+
+                            c.execute(
+                                "INSERT INTO movimientos_bancarios (id, empresa_id, cuenta_id, fecha, tipo, referencia, beneficiario, concepto, monto, cuenta_contrapartida, partida_no, usuario, created_at) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
+                                (f"mb-{uuid.uuid4().hex[:12]}", emp_str, cta_id, str(fecha_mov_b), tipo_mov_b, ref_mov_b.strip(), ben_mov_b.strip(), concepto_mov_b.strip(), float(monto_mov_b), cta_contra_b, p_no_b, curr_u["username"], now_b)
+                            )
+                            c.execute("UPDATE cuentas_bancarias SET saldo_actual = %s WHERE id = %s AND empresa_id = %s", (nuevo_saldo, cta_id, emp_str))
+                            conn.commit()
+                            conn.close()
+                            st.session_state["b_flash"] = f"✅ Movimiento registrado. Nuevo saldo en {row_b['banco']}: Q {nuevo_saldo:,.2f}" + (f" · Partida #{p_no_b} asentada." if p_no_b else ".")
+                            st.rerun()
+                        except Exception as err:
+                            if conn:
+                                try:
+                                    conn.rollback(); conn.close()
+                                except Exception:
+                                    pass
+                            st.error(f"❌ Error al registrar movimiento: {err}")
+
+    with t_b_hist:
+        if df_bancos.empty:
+            st.info("Sin cuentas bancarias.")
+        else:
+            filtro_cta = st.selectbox("Filtrar por cuenta bancaria:", ["Todas"] + [f"{r['banco']} - {r['numero_cuenta']}" for _, r in df_bancos.iterrows()], key="b_hist_flt")
+            q_mb = """
+                SELECT m.fecha AS "Fecha", b.banco AS "Banco", b.numero_cuenta AS "Cuenta",
+                       m.tipo AS "Tipo", m.referencia AS "Referencia", m.beneficiario AS "Beneficiario / Origen",
+                       m.concepto AS "Concepto", m.monto AS "Monto (Q)", m.partida_no AS "Partida #"
+                FROM movimientos_bancarios m
+                JOIN cuentas_bancarias b ON b.id = m.cuenta_id
+                WHERE m.empresa_id = %s
+                ORDER BY m.fecha DESC, m.created_at DESC
+            """
+            df_mb = pd.read_sql_query(q_mb, get_engine(), params=(emp_str,))
+            if filtro_cta != "Todas" and not df_mb.empty:
+                b_nom, b_num = filtro_cta.split(" - ", 1)
+                df_mb = df_mb[(df_mb["Banco"] == b_nom) & (df_mb["Cuenta"] == b_num)]
+            if df_mb.empty:
+                st.info("No hay movimientos bancarios registrados para este filtro.")
+            else:
+                st.dataframe(df_mb, use_container_width=True)
+                buf_b = io.BytesIO()
+                df_mb.to_excel(buf_b, index=False, engine="openpyxl")
+                st.download_button("📥 Descargar Movimientos Bancarios en Excel (.xlsx)", buf_b.getvalue(), f"Movimientos_Bancos_{selected_empresa_info[2]}.xlsx")
+
+    with t_b_cta:
+        with st.form("form_nueva_cuenta_banco"):
+            c1, c2, c3 = st.columns(3)
+            b_nombre = c1.text_input("Nombre del Banco *", placeholder="Ej. Banco Industrial / Banrural / G&T")
+            b_num = c2.text_input("Número de Cuenta *")
+            b_tipo = c3.selectbox("Tipo de Cuenta:", ["Monetaria", "Ahorro", "Tarjeta Corporativa"])
+            c4, c5 = st.columns(2)
+            b_cta_cont = c4.selectbox("Cuenta Contable Asociada:", opciones_banco_cont)
+            b_saldo_ini = c5.number_input("Saldo Inicial (Q):", min_value=0.0, step=100.0, format="%.2f")
+            if st.form_submit_button("💾 Guardar Cuenta Bancaria", type="primary"):
+                if b_nombre.strip() and b_num.strip():
+                    conn = get_db_connection()
+                    c = conn.cursor()
+                    c.execute(
+                        "INSERT INTO cuentas_bancarias (id, empresa_id, banco, numero_cuenta, tipo_cuenta, moneda, cuenta_contable, saldo_inicial, saldo_actual, created_at) VALUES (%s, %s, %s, %s, %s, 'GTQ', %s, %s, %s, %s)",
+                        (f"cta-{uuid.uuid4().hex[:10]}", emp_str, b_nombre.strip(), b_num.strip(), b_tipo, b_cta_cont, float(b_saldo_ini), float(b_saldo_ini), datetime.now().isoformat())
+                    )
+                    conn.commit(); conn.close()
+                    st.success("✅ Cuenta bancaria creada."); st.rerun()
+                else:
+                    st.error("Nombre del banco y número de cuenta son obligatorios.")
+
+# ==========================================
+# 4B. PARTIDAS CONTABLES (MANUALES)
+# ==========================================
+elif selected_menu == "✍️ Partidas Contables (Manuales)":
+    if not selected_emp_id:
+        st.stop()
+    st.title(f"✍️ Registro de Partidas Contables — {selected_empresa_info[1]}")
+    st.caption("Asienta partidas de diario manuales (ajustes, apertura, depreciaciones, planillas, reclasificaciones) con validación de partida doble.")
+
+    emp_str = str(selected_emp_id)
+    if "pm_lineas" not in st.session_state:
+        st.session_state.pm_lineas = []
+    if "pm_nonce" not in st.session_state:
+        st.session_state.pm_nonce = 0
+
+    df_nom_pm = pd.read_sql_query("SELECT codigo, nombre FROM nomenclatura WHERE empresa_id = %s ORDER BY codigo", get_engine(), params=(emp_str,))
+    opciones_pm = [f"{r['codigo']} - {r['nombre']}" for _, r in df_nom_pm.iterrows()] if not df_nom_pm.empty else ["1.1.01.01 - Caja General (Efectivo)"]
+
+    if st.session_state.get("pm_flash"):
+        st.success(st.session_state.pop("pm_flash"))
+
+    t_pm_crear, t_pm_ver = st.tabs(["➕ Crear Partida Contable", "📖 Consultar / Eliminar Partidas"])
+
+    with t_pm_crear:
+        c1, c2, c3 = st.columns([1.2, 1.5, 2.3])
+        pm_fecha = c1.date_input("Fecha de la Partida *:", value=hoy_gt(), key="pm_fecha")
+        pm_ref = c2.text_input("Documento / Referencia:", placeholder="Ej. AJ-001 / Planilla Ene", key="pm_ref")
+        pm_glosa = c3.text_input("Concepto / Glosa General *:", placeholder="Ej. Registro de planilla quincenal", key="pm_glosa")
+
+        st.markdown("---")
+        st.markdown("**Agregar líneas al asiento:**")
+        ln = st.session_state.pm_nonce
+        a1, a2, a3, a4 = st.columns([3, 1.3, 1.3, 1])
+        pm_cta = a1.selectbox("Cuenta Contable:", opciones_pm, key=f"pm_cta_{ln}")
+        pm_debe = a2.number_input("DEBE (Q):", min_value=0.0, step=50.0, format="%.2f", key=f"pm_debe_{ln}")
+        pm_haber = a3.number_input("HABER (Q):", min_value=0.0, step=50.0, format="%.2f", key=f"pm_haber_{ln}")
+        a4.markdown("&nbsp;", unsafe_allow_html=True)
+        if a4.button("➕ Agregar", key=f"pm_add_{ln}"):
+            if pm_debe > 0 and pm_haber > 0:
+                st.error("Una línea no puede tener monto en DEBE y HABER al mismo tiempo.")
+            elif pm_debe <= 0 and pm_haber <= 0:
+                st.error("Ingresa un monto mayor a 0 en DEBE o en HABER.")
+            else:
+                st.session_state.pm_lineas.append({
+                    "cuenta": pm_cta,
+                    "debe": round(float(pm_debe), 2),
+                    "haber": round(float(pm_haber), 2)
+                })
+                st.session_state.pm_nonce += 1
+                st.rerun()
+
+        if st.session_state.pm_lineas:
+            st.markdown("**Detalle de la partida en construcción:**")
+            for idx_l, lin in enumerate(st.session_state.pm_lineas):
+                r1, r2, r3, r4 = st.columns([3.5, 1.3, 1.3, 0.7])
+                r1.write(f"{idx_l + 1}. {lin['cuenta']}")
+                r2.write(f"Q {lin['debe']:,.2f}")
+                r3.write(f"Q {lin['haber']:,.2f}")
+                if r4.button("❌", key=f"pm_del_{idx_l}_{ln}"):
+                    st.session_state.pm_lineas.pop(idx_l)
+                    st.rerun()
+
+            tot_debe = round(sum(x["debe"] for x in st.session_state.pm_lineas), 2)
+            tot_haber = round(sum(x["haber"] for x in st.session_state.pm_lineas), 2)
+            diff = round(tot_debe - tot_haber, 2)
+
+            m1, m2, m3 = st.columns(3)
+            m1.metric("Total DEBE", f"Q {tot_debe:,.2f}")
+            m2.metric("Total HABER", f"Q {tot_haber:,.2f}")
+            m3.metric("Diferencia", f"Q {diff:,.2f}", delta="Cuadrada ✅" if abs(diff) < 0.01 and tot_debe > 0 else "Descuadrada ⚠️")
+
+            col_b1, col_b2 = st.columns([2, 1])
+            if col_b1.button("💾 Asentar Partida en Libro Diario", type="primary", key="pm_save_btn"):
+                if len(st.session_state.pm_lineas) < 2:
+                    st.error("Una partida contable debe tener al menos 2 líneas.")
+                elif not pm_glosa.strip():
+                    st.error("Ingresa el concepto o glosa de la partida.")
+                elif abs(diff) >= 0.01 or tot_debe <= 0:
+                    st.error(f"La partida no cuadra (Diferencia: Q {diff:,.2f}).")
+                else:
+                    conn = None
+                    try:
                         conn = get_db_connection()
                         c = conn.cursor()
-                        c.execute("INSERT INTO despensa_articulos VALUES (%s, %s, %s, %s, %s, %s, 0, %s)",
-                                  (f"desp-{int(datetime.now().timestamp())}", nom_d.strip(), cat_d, uni_d, float(stk_ini), float(stk_min), datetime.now().isoformat()))
+                        c.execute("SELECT COALESCE(MAX(partida_no), 0) + 1 FROM libro_diario WHERE empresa_id = %s", (emp_str,))
+                        p_no = int(c.fetchone()[0])
+                        now_pm = datetime.now().isoformat()
+                        ref_final = pm_ref.strip() if pm_ref.strip() else f"P-{p_no}"
+                        q_ld = "INSERT INTO libro_diario (empresa_id, partida_no, fecha, codigo_cuenta, nombre_cuenta, debe, haber, concepto, referencia_id, created_at) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)"
+                        for lin in st.session_state.pm_lineas:
+                            cod_c, nom_c = lin["cuenta"].split(" - ", 1) if " - " in lin["cuenta"] else (lin["cuenta"], lin["cuenta"])
+                            c.execute(q_ld, (emp_str, p_no, str(pm_fecha), cod_c, nom_c, lin["debe"], lin["haber"], pm_glosa.strip(), ref_final, now_pm))
+                        conn.commit()
+                        conn.close()
+                        st.session_state.pm_lineas = []
+                        st.session_state.pm_nonce += 1
+                        st.session_state["pm_flash"] = f"✅ Partida #{p_no} asentada correctamente por Q {tot_debe:,.2f}."
+                        st.rerun()
+                    except Exception as err:
+                        if conn:
+                            try:
+                                conn.rollback(); conn.close()
+                            except Exception:
+                                pass
+                        st.error(f"❌ Error al guardar partida: {err}")
+
+            if col_b2.button("🗑️ Limpiar líneas", key="pm_clear_btn"):
+                st.session_state.pm_lineas = []
+                st.session_state.pm_nonce += 1
+                st.rerun()
+        else:
+            st.info("Agrega las cuentas del DEBE y HABER para armar la partida.")
+
+    with t_pm_ver:
+        df_p_list = pd.read_sql_query("""
+            SELECT partida_no AS "Partida #", fecha AS "Fecha", codigo_cuenta AS "Código",
+                   nombre_cuenta AS "Cuenta", debe AS "Debe (Q)", haber AS "Haber (Q)",
+                   concepto AS "Glosa", referencia_id AS "Referencia"
+            FROM libro_diario WHERE empresa_id = %s
+            ORDER BY partida_no DESC, id ASC
+        """, get_engine(), params=(emp_str,))
+        if df_p_list.empty:
+            st.info("No hay partidas registradas.")
+        else:
+            st.dataframe(df_p_list, use_container_width=True)
+            if is_admin:
+                with st.expander("🗑️ Eliminar Partida del Libro Diario (Solo Administrador)"):
+                    partidas_unicas = sorted(df_p_list["Partida #"].unique().tolist(), reverse=True)
+                    p_del = st.selectbox("Selecciona el número de partida a eliminar:", partidas_unicas, key="pm_del_sel")
+                    if st.button("Confirmar Eliminación de Partida", type="secondary", key="pm_del_confirm"):
+                        conn = get_db_connection()
+                        c = conn.cursor()
+                        c.execute("DELETE FROM libro_diario WHERE empresa_id = %s AND partida_no = %s", (emp_str, int(p_del)))
                         conn.commit(); conn.close()
-                        st.success("Guardado."); st.rerun()
-
-    with t_desp2:
-        if not df_desp.empty:
-            with st.form("form_cons"):
-                art_dict = {f"{r['Artículo']} ({r['Categoría']} - Hay: {r['Existencia']})": r['id'] for _, r in df_desp.iterrows()}
-                asel = st.selectbox("Alimento a consumir:", list(art_dict.keys()))
-                c_cant = st.number_input("Cantidad:", min_value=0.1, step=1.0, value=1.0)
-                c_obs = st.text_input("Motivo:")
-                if st.form_submit_button("Rebajar Stock", type="primary"):
-                    conn = get_db_connection(); c = conn.cursor()
-                    c.execute("UPDATE despensa_articulos SET stock_actual = stock_actual - %s WHERE id = %s", (float(c_cant), art_dict[asel]))
-                    c.execute("INSERT INTO despensa_movimientos VALUES (%s, %s, %s, 'SALIDA', %s, %s, %s, %s)",
-                              (f"mov-{int(datetime.now().timestamp())}", art_dict[asel], str(hoy_gt()), float(c_cant), c_obs, curr_u['username'], datetime.now().isoformat()))
-                    conn.commit(); conn.close()
-                    st.success("Actualizado."); st.rerun()
-
-    with t_desp3:
-        if not df_desp.empty:
-            with st.form("form_ingr"):
-                art_dict2 = {f"{r['Artículo']} ({r['Categoría']})": r['id'] for _, r in df_desp.iterrows()}
-                asel2 = st.selectbox("Alimento a ingresar:", list(art_dict2.keys()))
-                i_cant = st.number_input("Cantidad:", min_value=0.1, step=1.0, value=1.0)
-                i_obs = st.text_input("Comentarios:")
-                if st.form_submit_button("Sumar Stock", type="primary"):
-                    conn = get_db_connection(); c = conn.cursor()
-                    c.execute("UPDATE despensa_articulos SET stock_actual = stock_actual + %s WHERE id = %s", (float(i_cant), art_dict2[asel2]))
-                    c.execute("INSERT INTO despensa_movimientos VALUES (%s, %s, %s, 'ENTRADA', %s, %s, %s, %s)",
-                              (f"mov-{int(datetime.now().timestamp())}", art_dict2[asel2], str(hoy_gt()), float(i_cant), i_obs, curr_u['username'], datetime.now().isoformat()))
-                    conn.commit(); conn.close()
-                    st.success("Actualizado."); st.rerun()
-
+                        st.success(f"Partida #{p_del} eliminada."); st.rerun()
 # ==========================================
 # 5. DIRECTORIO TERCEROS
 # ==========================================
@@ -3882,16 +4126,59 @@ elif selected_menu == "📦 Control de Inventarios (Kárdex)":
     df_prod = pd.read_sql_query("SELECT * FROM productos ORDER BY codigo ASC", get_engine())
 
     if not df_prod.empty:
-        cols_mostrar = {}
-        if 'codigo' in df_prod.columns: cols_mostrar['codigo'] = 'Código'
-        if 'descripcion' in df_prod.columns: cols_mostrar['descripcion'] = 'Descripción'
-        if 'existencia' in df_prod.columns: cols_mostrar['existencia'] = 'Existencia'
-        if 'costo_promedio' in df_prod.columns: cols_mostrar['costo_promedio'] = 'Costo Promedio (Q)'
-        if 'precio_venta' in df_prod.columns: cols_mostrar['precio_venta'] = 'Precio Venta Ref. (Q)'
+        df_inv_rep = df_prod.copy()
+        df_inv_rep["existencia"] = pd.to_numeric(df_inv_rep.get("existencia", 0), errors="coerce").fillna(0.0)
+        df_inv_rep["costo_promedio"] = pd.to_numeric(df_inv_rep.get("costo_promedio", 0), errors="coerce").fillna(0.0)
+        df_inv_rep["precio_venta"] = pd.to_numeric(df_inv_rep.get("precio_venta", 0), errors="coerce").fillna(0.0)
+        df_inv_rep["Valor Total (Q)"] = (df_inv_rep["existencia"] * df_inv_rep["costo_promedio"]).round(2)
 
-        df_vista = df_prod.rename(columns=cols_mostrar)
-        cols_finales = [c for c in ['Código', 'Descripción', 'Existencia', 'Costo Promedio (Q)', 'Precio Venta Ref. (Q)'] if c in df_vista.columns]
-        st.dataframe(df_vista[cols_finales], use_container_width=True)
+        cols_mostrar = {
+            'codigo': 'Código',
+            'descripcion': 'Descripción',
+            'existencia': 'Existencia',
+            'costo_promedio': 'Costo Promedio (Q)',
+            'precio_venta': 'Precio Venta Ref. (Q)'
+        }
+        df_vista = df_inv_rep.rename(columns=cols_mostrar)
+        cols_finales = [c for c in ['Código', 'Descripción', 'Existencia', 'Costo Promedio (Q)', 'Precio Venta Ref. (Q)', 'Valor Total (Q)'] if c in df_vista.columns]
+        df_tabla_inv = df_vista[cols_finales].copy()
+
+        solo_disp = st.checkbox("Mostrar solo productos con existencia disponible (> 0)", value=False, key="k_solo_disp")
+        if solo_disp:
+            df_tabla_inv = df_tabla_inv[df_tabla_inv["Existencia"] > 0].reset_index(drop=True)
+
+        m_inv1, m_inv2, m_inv3 = st.columns(3)
+        m_inv1.metric("Productos listados", len(df_tabla_inv))
+        m_inv2.metric("Unidades en existencia", f"{df_tabla_inv['Existencia'].sum():,.2f}")
+        m_inv3.metric("Valor Total del Inventario", f"Q {df_tabla_inv['Valor Total (Q)'].sum():,.2f}")
+
+        st.dataframe(df_tabla_inv, use_container_width=True)
+
+        emp_nom_inv = selected_empresa_info[1] if selected_empresa_info else "Empresa"
+        emp_nit_inv = selected_empresa_info[2] if selected_empresa_info else "S/N"
+        d_inv1, d_inv2 = st.columns(2)
+        buf_inv_xls = io.BytesIO()
+        df_tabla_inv.to_excel(buf_inv_xls, index=False, engine="openpyxl")
+        d_inv1.download_button(
+            "📥 Descargar Inventario Disponible en Excel (.xlsx)",
+            buf_inv_xls.getvalue(),
+            f"Inventario_Disponible_{emp_nit_inv}_{hoy_gt()}.xlsx",
+            key="dl_inv_xls"
+        )
+        pdf_inv = exportar_reporte_pdf(
+            df_tabla_inv,
+            "REPORTE DE INVENTARIO DISPONIBLE (KÁRDEX)",
+            emp_nom_inv,
+            emp_nit_inv,
+            f"Al {hoy_gt():%d/%m/%Y}"
+        )
+        d_inv2.download_button(
+            "📄 Descargar Inventario Disponible en PDF",
+            pdf_inv,
+            f"Inventario_Disponible_{emp_nit_inv}_{hoy_gt()}.pdf",
+            "application/pdf",
+            key="dl_inv_pdf"
+        )
     else:
         st.info("No hay productos registrados en el catálogo.")
 
