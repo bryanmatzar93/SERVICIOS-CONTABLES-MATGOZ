@@ -3564,6 +3564,29 @@ elif selected_menu == "🏦 Control de Bancos":
             created_at TEXT
         );
     """)
+    # Asegurar que existan todas las columnas si la tabla cuentas_bancarias ya existia antes
+    for sql_col in (
+        "ALTER TABLE cuentas_bancarias ADD COLUMN IF NOT EXISTS banco TEXT",
+        "ALTER TABLE cuentas_bancarias ADD COLUMN IF NOT EXISTS numero_cuenta TEXT",
+        "ALTER TABLE cuentas_bancarias ADD COLUMN IF NOT EXISTS tipo_cuenta TEXT DEFAULT 'Monetaria'",
+        "ALTER TABLE cuentas_bancarias ADD COLUMN IF NOT EXISTS moneda TEXT DEFAULT 'GTQ'",
+        "ALTER TABLE cuentas_bancarias ADD COLUMN IF NOT EXISTS cuenta_contable TEXT DEFAULT '1.1.01.02 - Bancos'",
+        "ALTER TABLE cuentas_bancarias ADD COLUMN IF NOT EXISTS saldo_inicial NUMERIC DEFAULT 0",
+        "ALTER TABLE cuentas_bancarias ADD COLUMN IF NOT EXISTS saldo_actual NUMERIC DEFAULT 0",
+    ):
+        try:
+            c.execute(sql_col)
+            conn.commit()
+        except Exception:
+            conn.rollback()
+
+    # Si existe la columna antigua nombre_banco, copiarla hacia banco
+    try:
+        c.execute("UPDATE cuentas_bancarias SET banco = nombre_banco WHERE (banco IS NULL OR banco = '') AND nombre_banco IS NOT NULL")
+        conn.commit()
+    except Exception:
+        conn.rollback()
+
     conn.commit()
     conn.close()
 
