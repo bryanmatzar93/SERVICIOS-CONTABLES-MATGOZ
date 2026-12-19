@@ -670,6 +670,68 @@ def leer_productos(empresa_id=None):
         return df
     except Exception:
         return pd.DataFrame(columns=cols)
+def leer_kardex_por_empresa(empresa_id):
+    """Devuelve solo los productos con movimientos o creados por la empresa activa,
+    calculando Existencia y Costo Promedio exclusivamente con sus propias Compras y Ventas."""
+    cols = ["id", "codigo", "descripcion", "existencia", "costo_promedio", "precio_venta"]
+    if not empresa_id:
+        return pd.DataFrame(columns=cols)
+    emp = str(empresa_id)
+    engine = get_engine()
+    try:
+        df_movs = pd.read_sql_query("""
+            SELECT fi.producto_id, fi.cantidad, fi.costo_total,
+                   f.tipo, f.fecha, f.created_at, fi.created_at AS item_created
+            FROM factura_items fi
+            JOIN facturas f ON f.id = fi.factura_id AND f.empresa_id = fi.empresa_id
+            WHERE fi.empresa_id = %s
+            ORDER BY f.fecha ASC, f.created_at ASC, fi.created_at ASC
+        """, engine, params=(emp,))
+
+        # Calcular existencia y costo promedio ponderado solo para esta empresa
+        estado = {}
+        for _, r in df_movs.iterrows():
+            pid = str(r["producto_id"])
+            cant = float(r["cantidad"] or 0.0)
+            cst = float(r["costo_total"] or 0.0)
+            if pid not in estado:
+                estado[pid] = {"ex": 0.0, "cp": 0.0}
+            if r["tipo"] == "COMPRA":
+                ex_ant, cp_ant = estado[pid]["ex"], estado[pid]["cp"]
+                ex_n = ex_ant + cant
+                cp_n = round(((ex_ant * cp_ant) + cst) / ex_n, 2) if ex_n > 0 else (round(cst / cant, 2) if cant > 0 else cp_ant)
+                estado[pid]["ex"] = ex_n
+                estado[pid]["cp"] = cp_n
+            elif r["tipo"] == "VENTA":
+                estado[pid]["ex"] = estado[pid]["ex"] - cant
+
+        # Traer también productos creados directamente por esta empresa (aunque aún no tengan facturas)
+        df_prods = pd.read_sql_query("""
+            SELECT id, empresa_id, codigo, descripcion, precio_venta
+            FROM productos
+            ORDER BY codigo ASC
+        """, engine)
+
+        if df_prods.empty:
+            return pd.DataFrame(columns=cols)
+
+        df_prods["id_str"] = df_prods["id"].astype(str)
+        df_prods["emp_str"] = df_prods["empresa_id"].astype(str)
+
+        # Filtrar: solo productos con movimientos en esta empresa O creados por ella
+        mask = df_prods["id_str"].isin(estado.keys()) | (df_prods["emp_str"] == emp)
+        df_emp = df_prods[mask].copy()
+
+        if df_emp.empty:
+            return pd.DataFrame(columns=cols)
+
+        df_emp["existencia"] = df_emp["id_str"].map(lambda x: estado.get(x, {}).get("ex", 0.0))
+        df_emp["costo_promedio"] = df_emp["id_str"].map(lambda x: estado.get(x, {}).get("cp", 0.0))
+        df_emp["precio_venta"] = pd.to_numeric(df_emp["precio_venta"], errors="coerce").fillna(0.0)
+
+        return df_emp[cols].reset_index(drop=True)
+    except Exception:
+        return pd.DataFrame(columns=cols)
 
 @st.cache_data(ttl=300, show_spinner=False)
 def cargar_terceros(tipos):
@@ -4146,7 +4208,11 @@ elif selected_menu == "📦 Control de Inventarios (Kárdex)":
     dict_tipos = {r[0].lower(): r[1].lower() for r in info_cols}
     conn.close()
 
-    df_prod = pd.read_sql_query("SELECT * FROM productos ORDER BY codigo ASC", get_engine())
+    conn.close()
+    # Catálogo corporativo completo (solo para calcular siguiente correlativo y poder editar)
+    df_prod_corp = leer_productos()
+    # Vista aislada del Kárdex: solo los datos e inventarios de la empresa activa
+    df_prod = leer_kardex_por_empresa(selected_emp_id)
 
     if not df_prod.empty:
         df_inv_rep = df_prod.copy()
@@ -4215,13 +4281,13 @@ elif selected_menu == "📦 Control de Inventarios (Kárdex)":
 
     with t_crear_p:
         prox_cod = "1"
-        if not df_prod.empty and 'codigo' in df_prod.columns:
+        if not df_prod_corp.empty and 'codigo' in df_prod_corp.columns:
             try:
-                numeros = [int(re.sub(r'\D', '', str(x))) for x in df_prod['codigo'] if re.sub(r'\D', '', str(x))]
+                numeros = [int(re.sub(r'\D', '', str(x))) for x in df_prod_corp['codigo'] if re.sub(r'\D', '', str(x))]
                 if numeros:
                     prox_cod = str(max(numeros) + 1)
             except Exception:
-                prox_cod = str(len(df_prod) + 1)
+                prox_cod = str(len(df_prod_corp) + 1)
 
         with st.form("form_prod_corporativo"):
             c1, c2 = st.columns(2)
