@@ -2179,6 +2179,120 @@ def ui_opciones_impresion(pfx):
         nombre = n1.text_input("Nombre del Perito Contador", key=f"{pfx}_cont_nom")
         sat = n2.text_input("Número de registro SAT del Contador", key=f"{pfx}_cont_sat")
     return {"folio": int(folio), "incluir": incluir, "nombre": nombre.strip(), "sat": sat.strip()}
+# ==========================================
+# PARCHE: EXPORTACIÓN PDF POR RANGO DE FECHAS (SIN ALTERAR VISTAS ACTUALES)
+# ==========================================
+def ui_pdf_rango_fechas(empresa_id, empresa_nom, empresa_nit, tipo_reporte, key_prefix):
+    """
+    Muestra un expander con selector de Fecha Inicio y Fecha Fin para descargar
+    el PDF del período exacto, sin afectar las tablas ni filtros de la pantalla.
+    tipo_reporte: 'balance_saldos' | 'balance_situacion' | 'estado_resultados'
+    """
+    with st.expander("📅 Exportar PDF por Rango de Fechas Personalizado", expanded=False):
+        hoy = hoy_gt()
+        c1, c2, c3 = st.columns([1.2, 1.2, 1.6])
+        f_ini = c1.date_input("Fecha Inicio:", value=date(hoy.year, hoy.month, 1), key=f"{key_prefix}_pdf_fini")
+        f_fin = c2.date_input("Fecha Fin:", value=hoy, key=f"{key_prefix}_pdf_ffin")
+
+        if f_ini > f_fin:
+            c3.warning("⚠️ La fecha de inicio no puede ser mayor a la fecha fin.")
+            return
+
+        periodo_txt = f"Del {f_ini.strftime('%d/%m/%Y')} al {f_fin.strftime('%d/%m/%Y')}"
+
+        if tipo_reporte == "balance_saldos":
+            titulo = "Balance General de Saldos"
+            query = """
+                SELECT n.codigo AS "Código",
+                       n.nombre AS "Cuenta",
+                       n.tipo AS "Tipo",
+                       CASE WHEN COALESCE(SUM(d.debe), 0) > COALESCE(SUM(d.haber), 0)
+                            THEN ROUND((COALESCE(SUM(d.debe), 0) - COALESCE(SUM(d.haber), 0))::numeric, 2)
+                            ELSE 0.0 END AS "Saldo Deudor (Q)",
+                       CASE WHEN COALESCE(SUM(d.haber), 0) > COALESCE(SUM(d.debe), 0)
+                            THEN ROUND((COALESCE(SUM(d.haber), 0) - COALESCE(SUM(d.debe), 0))::numeric, 2)
+                            ELSE 0.0 END AS "Saldo Acreedor (Q)"
+                FROM nomenclatura n
+                LEFT JOIN libro_diario d
+                       ON n.codigo = d.codigo_cuenta
+                      AND d.empresa_id = n.empresa_id
+                      AND d.fecha::date BETWEEN %s AND %s
+                WHERE n.empresa_id = %s
+                GROUP BY n.codigo, n.nombre, n.tipo
+                HAVING COALESCE(SUM(d.debe), 0) > 0 OR COALESCE(SUM(d.haber), 0) > 0
+                ORDER BY n.codigo ASC
+            """
+            params = (f_ini, f_fin, str(empresa_id))
+            nombre_archivo = f"Balance_Saldos_{empresa_nit}_{f_ini}_{f_fin}.pdf"
+
+        elif tipo_reporte == "balance_situacion":
+            titulo = "Balance de Situación Financiera"
+            query = """
+                SELECT n.codigo AS "Código",
+                       n.nombre AS "Cuenta",
+                       n.tipo AS "Clasificación",
+                       ROUND((
+                           CASE
+                               WHEN n.codigo LIKE '1%%' THEN COALESCE(SUM(d.debe - d.haber), 0)
+                               ELSE COALESCE(SUM(d.haber - d.debe), 0)
+                           END
+                       )::numeric, 2) AS "Saldo (Q)"
+                FROM nomenclatura n
+                LEFT JOIN libro_diario d
+                       ON n.codigo = d.codigo_cuenta
+                      AND d.empresa_id = n.empresa_id
+                      AND d.fecha::date BETWEEN %s AND %s
+                WHERE n.empresa_id = %s
+                  AND (n.codigo LIKE '1%%' OR n.codigo LIKE '2%%' OR n.codigo LIKE '3%%')
+                GROUP BY n.codigo, n.nombre, n.tipo
+                HAVING COALESCE(SUM(d.debe), 0) > 0 OR COALESCE(SUM(d.haber), 0) > 0
+                ORDER BY n.codigo ASC
+            """
+            params = (f_ini, f_fin, str(empresa_id))
+            nombre_archivo = f"Balance_Situacion_{empresa_nit}_{f_ini}_{f_fin}.pdf"
+
+        else:  # estado_resultados
+            titulo = "Estado de Resultados"
+            query = """
+                SELECT n.codigo AS "Código",
+                       n.nombre AS "Cuenta",
+                       n.tipo AS "Clasificación",
+                       ROUND((
+                           CASE
+                               WHEN n.codigo LIKE '4%%' THEN COALESCE(SUM(d.haber - d.debe), 0)
+                               ELSE COALESCE(SUM(d.debe - d.haber), 0)
+                           END
+                       )::numeric, 2) AS "Monto (Q)"
+                FROM nomenclatura n
+                LEFT JOIN libro_diario d
+                       ON n.codigo = d.codigo_cuenta
+                      AND d.empresa_id = n.empresa_id
+                      AND d.fecha::date BETWEEN %s AND %s
+                WHERE n.empresa_id = %s
+                  AND (n.codigo LIKE '4%%' OR n.codigo LIKE '5%%' OR n.codigo LIKE '6%%')
+                GROUP BY n.codigo, n.nombre, n.tipo
+                HAVING COALESCE(SUM(d.debe), 0) > 0 OR COALESCE(SUM(d.haber), 0) > 0
+                ORDER BY n.codigo ASC
+            """
+            params = (f_ini, f_fin, str(empresa_id))
+            nombre_archivo = f"Estado_Resultados_{empresa_nit}_{f_ini}_{f_fin}.pdf"
+
+        df_rango = pd.read_sql_query(query, get_engine(), params=params)
+
+        if df_rango.empty:
+            c3.info("Sin movimientos en el rango seleccionado.")
+            return
+
+        pdf_buf = exportar_reporte_pdf(df_rango, titulo, empresa_nom, empresa_nit, periodo_txt)
+
+        c3.download_button(
+            label="📄 Descargar PDF del Rango",
+            data=pdf_buf,
+            file_name=nombre_archivo,
+            mime="application/pdf",
+            use_container_width=True,
+            key=f"{key_prefix}_pdf_dl_rango"
+        )
 
 # ==========================================
 # EXPORTACIÓN PDF FISCAL Y REPORTES
@@ -4708,7 +4822,13 @@ elif selected_menu == "⚖️ Balance General (Saldos)":
             st.download_button("📥 Descargar Balance en Excel (.xlsx)", b_xls2.getvalue(), f"Balance_{anio_b}.xlsx")
         else:
             st.info("Sin registros en el período seleccionado.")
-
+ui_pdf_rango_fechas(
+        empresa_id=selected_emp_id,
+        empresa_nom=selected_empresa_info[1],
+        empresa_nit=selected_empresa_info[2],
+        tipo_reporte="balance_saldos",
+        key_prefix="bsal"
+    )
 # ==========================================
 # 15. BALANCE DE SITUACIÓN FINANCIERA (CLASIFICADO CON GANANCIA)
 # ==========================================
@@ -4841,6 +4961,13 @@ elif selected_menu == "🏛️ Balance Situación Financiera":
             col_ds2.download_button("📄 Descargar Balance Situación en PDF", pdf_s, f"Situacion_Financiera_{periodo_label}.pdf", "application/pdf")
         else:
             st.info("Sin registros en este período.")
+ui_pdf_rango_fechas(
+        empresa_id=selected_emp_id,
+        empresa_nom=selected_empresa_info[1],
+        empresa_nit=selected_empresa_info[2],
+        tipo_reporte="balance_situacion",
+        key_prefix="bsit"
+    )
 
 # ==========================================
 # 16. ESTADO DE RESULTADOS (OFICIAL GUATEMALA)
@@ -4973,7 +5100,13 @@ elif selected_menu == "📉 Estado de Resultados":
                 pdf_er = exportar_estado_financiero_pdf(res_er["lineas"], "ESTADO DE RESULTADOS", selected_empresa_info[1], selected_empresa_info[2],
                                                         periodo_txt, opts_er["folio"], cert_er, nivel=4, fecha_cierre=f_fin, tipo_cert="resultados")
                 col_de2.download_button("📄 Descargar Estado de Resultados en PDF", pdf_er, f"Estado_Resultados_{lbl_periodo}.pdf", "application/pdf")
-
+ui_pdf_rango_fechas(
+        empresa_id=selected_emp_id,
+        empresa_nom=selected_empresa_info[1],
+        empresa_nit=selected_empresa_info[2],
+        tipo_reporte="estado_resultados",
+        key_prefix="eres"
+    )
 # ==========================================
 # 17. NOMENCLATURA CONTABLE
 # ==========================================
