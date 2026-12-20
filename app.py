@@ -2180,13 +2180,13 @@ def ui_opciones_impresion(pfx):
         sat = n2.text_input("Número de registro SAT del Contador", key=f"{pfx}_cont_sat")
     return {"folio": int(folio), "incluir": incluir, "nombre": nombre.strip(), "sat": sat.strip()}
 # ==========================================
-# PARCHE: EXPORTACIÓN PDF POR RANGO DE FECHAS (SIN ALTERAR VISTAS ACTUALES)
+# PARCHE: EXPORTACIÓN PDF POR RANGO DE FECHAS (CON FORMATO FORMAL)
 # ==========================================
-def ui_pdf_rango_fechas(empresa_id, empresa_nom, empresa_nit, tipo_reporte, key_prefix):
+def ui_pdf_rango_fechas(empresa_id, empresa_nom, empresa_nit, tipo_reporte, key_prefix, regimen=""):
     """
     Muestra un expander con selector de Fecha Inicio y Fecha Fin para descargar
-    el PDF del período exacto, sin afectar las tablas ni filtros de la pantalla.
-    tipo_reporte: 'balance_saldos' | 'balance_situacion' | 'estado_resultados'
+    el PDF con el formato contable formal (mismo diseño que en pantalla),
+    sin afectar los filtros ni tablas actuales.
     """
     with st.expander("📅 Exportar PDF por Rango de Fechas Personalizado", expanded=False):
         hoy = hoy_gt()
@@ -2198,95 +2198,129 @@ def ui_pdf_rango_fechas(empresa_id, empresa_nom, empresa_nit, tipo_reporte, key_
             c3.warning("⚠️ La fecha de inicio no puede ser mayor a la fecha fin.")
             return
 
-        periodo_txt = f"Del {f_ini.strftime('%d/%m/%Y')} al {f_fin.strftime('%d/%m/%Y')}"
+        periodo_txt = f"Período: {f_ini.strftime('%d/%m/%Y')} al {f_fin.strftime('%d/%m/%Y')}"
+        engine = get_engine()
 
-        if tipo_reporte == "balance_saldos":
-            titulo = "Balance General de Saldos"
-            query = """
-                SELECT n.codigo AS "Código",
-                       n.nombre AS "Cuenta",
-                       n.tipo AS "Tipo",
-                       CASE WHEN COALESCE(SUM(d.debe), 0) > COALESCE(SUM(d.haber), 0)
-                            THEN ROUND((COALESCE(SUM(d.debe), 0) - COALESCE(SUM(d.haber), 0))::numeric, 2)
-                            ELSE 0.0 END AS "Saldo Deudor (Q)",
-                       CASE WHEN COALESCE(SUM(d.haber), 0) > COALESCE(SUM(d.debe), 0)
-                            THEN ROUND((COALESCE(SUM(d.haber), 0) - COALESCE(SUM(d.debe), 0))::numeric, 2)
-                            ELSE 0.0 END AS "Saldo Acreedor (Q)"
-                FROM nomenclatura n
-                LEFT JOIN libro_diario d
-                       ON n.codigo = d.codigo_cuenta
-                      AND d.empresa_id = n.empresa_id
-                      AND d.fecha::date BETWEEN %s AND %s
-                WHERE n.empresa_id = %s
-                GROUP BY n.codigo, n.nombre, n.tipo
-                HAVING COALESCE(SUM(d.debe), 0) > 0 OR COALESCE(SUM(d.haber), 0) > 0
-                ORDER BY n.codigo ASC
+        if tipo_reporte == "estado_resultados":
+            q_er = """
+                SELECT d.codigo_cuenta AS codigo, d.nombre_cuenta AS cuenta, n.tipo AS tipo,
+                       SUM(CASE WHEN n.tipo = 'Ingreso' THEN (d.haber - d.debe) ELSE (d.debe - d.haber) END) AS total_mov
+                FROM libro_diario d
+                JOIN nomenclatura n ON d.codigo_cuenta = n.codigo AND d.empresa_id = n.empresa_id
+                WHERE d.empresa_id = %s
+                  AND d.fecha::date BETWEEN %s AND %s
+                  AND n.tipo IN ('Ingreso', 'Costo', 'Gasto')
+                GROUP BY d.codigo_cuenta, d.nombre_cuenta, n.tipo
+                ORDER BY d.codigo_cuenta ASC
             """
-            params = (f_ini, f_fin, str(empresa_id))
-            nombre_archivo = f"Balance_Saldos_{empresa_nit}_{f_ini}_{f_fin}.pdf"
+            df_r = pd.read_sql_query(q_er, engine, params=(str(empresa_id), f_ini, f_fin))
+            if df_r.empty:
+                c3.info("Sin movimientos en el rango seleccionado.")
+                return
+            df_r["total_mov"] = pd.to_numeric(df_r["total_mov"], errors="coerce").fillna(0.0)
+            df_r["seccion"] = [seccion_er(c_, t_) for c_, t_ in zip(df_r["codigo"], df_r["tipo"])]
 
-        elif tipo_reporte == "balance_situacion":
-            titulo = "Balance de Situación Financiera"
-            query = """
-                SELECT n.codigo AS "Código",
-                       n.nombre AS "Cuenta",
-                       n.tipo AS "Clasificación",
-                       ROUND((
-                           CASE
-                               WHEN n.codigo LIKE '1%%' THEN COALESCE(SUM(d.debe - d.haber), 0)
-                               ELSE COALESCE(SUM(d.haber - d.debe), 0)
-                           END
-                       )::numeric, 2) AS "Saldo (Q)"
-                FROM nomenclatura n
-                LEFT JOIN libro_diario d
-                       ON n.codigo = d.codigo_cuenta
-                      AND d.empresa_id = n.empresa_id
-                      AND d.fecha::date BETWEEN %s AND %s
-                WHERE n.empresa_id = %s
-                  AND (n.codigo LIKE '1%%' OR n.codigo LIKE '2%%' OR n.codigo LIKE '3%%')
-                GROUP BY n.codigo, n.nombre, n.tipo
-                HAVING COALESCE(SUM(d.debe), 0) > 0 OR COALESCE(SUM(d.haber), 0) > 0
-                ORDER BY n.codigo ASC
-            """
-            params = (f_ini, f_fin, str(empresa_id))
-            nombre_archivo = f"Balance_Situacion_{empresa_nit}_{f_ini}_{f_fin}.pdf"
-
-        else:  # estado_resultados
-            titulo = "Estado de Resultados"
-            query = """
-                SELECT n.codigo AS "Código",
-                       n.nombre AS "Cuenta",
-                       n.tipo AS "Clasificación",
-                       ROUND((
-                           CASE
-                               WHEN n.codigo LIKE '4%%' THEN COALESCE(SUM(d.haber - d.debe), 0)
-                               ELSE COALESCE(SUM(d.debe - d.haber), 0)
-                           END
-                       )::numeric, 2) AS "Monto (Q)"
-                FROM nomenclatura n
-                LEFT JOIN libro_diario d
-                       ON n.codigo = d.codigo_cuenta
-                      AND d.empresa_id = n.empresa_id
-                      AND d.fecha::date BETWEEN %s AND %s
-                WHERE n.empresa_id = %s
-                  AND (n.codigo LIKE '4%%' OR n.codigo LIKE '5%%' OR n.codigo LIKE '6%%')
-                GROUP BY n.codigo, n.nombre, n.tipo
-                HAVING COALESCE(SUM(d.debe), 0) > 0 OR COALESCE(SUM(d.haber), 0) > 0
-                ORDER BY n.codigo ASC
-            """
-            params = (f_ini, f_fin, str(empresa_id))
+            res_er = armar_estado_resultados(df_r, regimen or "Opcional Simplificado")
+            opts = ui_opciones_impresion(f"{key_prefix}_rf")
+            cert = {"nombre": opts["nombre"], "sat": opts["sat"]} if opts["incluir"] else None
+            pdf_buf = exportar_estado_financiero_pdf(
+                res_er["lineas"],
+                "ESTADO DE RESULTADOS",
+                empresa_nom,
+                empresa_nit,
+                periodo_txt,
+                opts["folio"],
+                cert,
+                nivel=4,
+                fecha_cierre=f_fin,
+                tipo_cert="resultados"
+            )
             nombre_archivo = f"Estado_Resultados_{empresa_nit}_{f_ini}_{f_fin}.pdf"
 
-        df_rango = pd.read_sql_query(query, get_engine(), params=params)
+        elif tipo_reporte == "balance_situacion":
+            q_sit = """
+                SELECT n.codigo, n.nombre, n.tipo,
+                       SUM(d.debe) AS tot_debe, SUM(d.haber) AS tot_haber
+                FROM libro_diario d
+                JOIN nomenclatura n ON d.codigo_cuenta = n.codigo AND d.empresa_id = n.empresa_id
+                WHERE d.empresa_id = %s
+                  AND d.fecha::date BETWEEN %s AND %s
+                GROUP BY n.codigo, n.nombre, n.tipo
+                ORDER BY n.codigo ASC
+            """
+            df_s = pd.read_sql_query(q_sit, engine, params=(str(empresa_id), f_ini, f_fin))
+            if df_s.empty:
+                c3.info("Sin movimientos en el rango seleccionado.")
+                return
+            df_s['Saldo'] = df_s.apply(
+                lambda r: (r['tot_debe'] - r['tot_haber']) if r['tipo'] in ('Activo', 'Gasto', 'Costo') else (r['tot_haber'] - r['tot_debe']),
+                axis=1
+            )
+            tot_ing = df_s[df_s['tipo'] == 'Ingreso']['Saldo'].sum()
+            tot_gas = df_s[df_s['tipo'].isin(['Gasto', 'Costo'])]['Saldo'].sum()
+            m_imp, ganancia_neta, tasa_txt = calcular_impuesto_renta(regimen or "Opcional Simplificado", tot_ing, tot_ing - tot_gas)
 
-        if df_rango.empty:
-            c3.info("Sin movimientos en el rango seleccionado.")
-            return
+            bal = armar_balance_situacion(
+                df_s[df_s['tipo'] == 'Activo'],
+                df_s[df_s['tipo'] == 'Pasivo'],
+                df_s[df_s['tipo'] == 'Capital'],
+                m_imp,
+                ganancia_neta,
+                tasa_txt
+            )
+            opts = ui_opciones_impresion(f"{key_prefix}_rf")
+            cert = {"nombre": opts["nombre"], "sat": opts["sat"]} if opts["incluir"] else None
+            pdf_buf = exportar_estado_financiero_pdf(
+                bal["lineas"],
+                "BALANCE DE SITUACIÓN FINANCIERA",
+                empresa_nom,
+                empresa_nit,
+                f"Al {f_fin.strftime('%d/%m/%Y')}",
+                opts["folio"],
+                cert,
+                nivel=4,
+                fecha_cierre=f_fin,
+                tipo_cert="situacion"
+            )
+            nombre_archivo = f"Balance_Situacion_{empresa_nit}_{f_ini}_{f_fin}.pdf"
 
-        pdf_buf = exportar_reporte_pdf(df_rango, titulo, empresa_nom, empresa_nit, periodo_txt)
+        else:  # balance_saldos
+            q_sal = """
+                SELECT codigo_cuenta AS "Código",
+                       nombre_cuenta AS "Cuenta",
+                       ROUND(COALESCE(SUM(debe), 0)::numeric, 2) AS "Total Debe (Q)",
+                       ROUND(COALESCE(SUM(haber), 0)::numeric, 2) AS "Total Haber (Q)"
+                FROM libro_diario
+                WHERE empresa_id = %s
+                  AND fecha::date BETWEEN %s AND %s
+                GROUP BY codigo_cuenta, nombre_cuenta
+                HAVING COALESCE(SUM(debe), 0) > 0 OR COALESCE(SUM(haber), 0) > 0
+                ORDER BY codigo_cuenta ASC
+            """
+            df_sal = pd.read_sql_query(q_sal, engine, params=(str(empresa_id), f_ini, f_fin))
+            if df_sal.empty:
+                c3.info("Sin movimientos en el rango seleccionado.")
+                return
+            df_sal['Saldo Deudor (Q)'] = df_sal.apply(
+                lambda r: round(r['Total Debe (Q)'] - r['Total Haber (Q)'], 2) if r['Total Debe (Q)'] >= r['Total Haber (Q)'] else 0.0, axis=1
+            )
+            df_sal['Saldo Acreedor (Q)'] = df_sal.apply(
+                lambda r: round(r['Total Haber (Q)'] - r['Total Debe (Q)'], 2) if r['Total Haber (Q)'] > r['Total Debe (Q)'] else 0.0, axis=1
+            )
+            totales = pd.DataFrame([{
+                "Código": "",
+                "Cuenta": "SUMAS IGUALES",
+                "Total Debe (Q)": round(df_sal["Total Debe (Q)"].sum(), 2),
+                "Total Haber (Q)": round(df_sal["Total Haber (Q)"].sum(), 2),
+                "Saldo Deudor (Q)": round(df_sal["Saldo Deudor (Q)"].sum(), 2),
+                "Saldo Acreedor (Q)": round(df_sal["Saldo Acreedor (Q)"].sum(), 2),
+            }])
+            df_sal = pd.concat([df_sal, totales], ignore_index=True)
+            pdf_buf = exportar_reporte_pdf(df_sal, "Balance General de Saldos", empresa_nom, empresa_nit, periodo_txt)
+            nombre_archivo = f"Balance_Saldos_{empresa_nit}_{f_ini}_{f_fin}.pdf"
 
         c3.download_button(
-            label="📄 Descargar PDF del Rango",
+            label="📄 Descargar PDF Formal del Rango",
             data=pdf_buf,
             file_name=nombre_archivo,
             mime="application/pdf",
@@ -2532,6 +2566,7 @@ with st.sidebar:
     st.divider()
     menu_options = [
         "📊 Resumen General",
+	"📊 Panel Gerencial",
         "🛒 Factura de Compras",
         "📈 Factura de Ventas",
         "🏦 Control de Bancos",
@@ -2572,6 +2607,104 @@ if selected_menu == "📊 Resumen General":
     c3.metric("💳 Cuentas por Pagar (CXP)", f"Q {df_f[(df_f['tipo']=='COMPRA') & (df_f['estado_pago']=='PENDIENTE')]['saldo_pendiente'].sum() if not df_f.empty else 0:,.2f}")
     c4.metric("💰 Cuentas por Cobrar (CXC)", f"Q {df_f[(df_f['tipo']=='VENTA') & (df_f['estado_pago']=='PENDIENTE')]['saldo_pendiente'].sum() if not df_f.empty else 0:,.2f}")
 
+# ==========================================
+# 1B. PANEL GERENCIAL (TOP CLIENTES Y TOP PRODUCTOS)
+# ==========================================
+elif selected_menu == "📊 Panel Gerencial":
+    if not selected_emp_id:
+        st.warning("Selecciona una empresa primero.")
+        st.stop()
+
+    st.title(f"📊 Panel Gerencial — {selected_empresa_info[1]}")
+    st.caption(f"NIT: {selected_empresa_info[2]} | Análisis ejecutivo para toma de decisiones")
+
+    hoy = hoy_gt()
+    f1, f2, f3 = st.columns([1.2, 1.2, 1])
+    g_ini = f1.date_input("Desde:", value=date(hoy.year, 1, 1), key="ger_fini")
+    g_fin = f2.date_input("Hasta:", value=hoy, key="ger_ffin")
+    top_n = f3.selectbox("Mostrar Top:", [5, 10, 15, 20, 50], index=1, key="ger_topn")
+
+    if g_ini > g_fin:
+        st.error("La fecha de inicio no puede ser mayor a la fecha fin.")
+        st.stop()
+
+    engine = get_engine()
+    emp_str = str(selected_emp_id)
+
+    # Top de Clientes
+    df_cli = pd.read_sql_query("""
+        SELECT tercero_nit AS "NIT",
+               tercero_nombre AS "Cliente",
+               COUNT(*) AS "Facturas",
+               ROUND(COALESCE(SUM(subtotal), 0)::numeric, 2) AS "Base sin IVA (Q)",
+               ROUND(COALESCE(SUM(total), 0)::numeric, 2) AS "Total Facturado (Q)"
+        FROM facturas
+        WHERE empresa_id = %s
+          AND tipo = 'VENTA'
+          AND fecha::date BETWEEN %s AND %s
+        GROUP BY tercero_nit, tercero_nombre
+        ORDER BY "Total Facturado (Q)" DESC
+        LIMIT %s
+    """, engine, params=(emp_str, g_ini, g_fin, int(top_n)))
+
+    # Top de Productos (por cantidad vendida y monto)
+    df_prod_top = pd.DataFrame()
+    if st.session_state.get("schema_items"):
+        df_prod_top = pd.read_sql_query("""
+            SELECT COALESCE(p.codigo, '') AS "Código",
+                   COALESCE(p.descripcion, fi.descripcion) AS "Producto",
+                   ROUND(COALESCE(SUM(fi.cantidad), 0)::numeric, 2) AS "Unidades Vendidas",
+                   ROUND(COALESCE(SUM(fi.costo_total), 0)::numeric, 2) AS "Costo Total (Q)",
+                   ROUND(COALESCE(SUM(CASE WHEN COALESCE(fi.precio_total, 0) > 0 THEN fi.precio_total ELSE 0 END), 0)::numeric, 2) AS "Ventas Ref. (Q)"
+            FROM factura_items fi
+            JOIN facturas f ON f.id = fi.factura_id AND f.empresa_id = fi.empresa_id
+            LEFT JOIN productos p ON CAST(p.id AS TEXT) = fi.producto_id
+            WHERE fi.empresa_id = %s
+              AND f.tipo = 'VENTA'
+              AND f.fecha::date BETWEEN %s AND %s
+            GROUP BY p.codigo, COALESCE(p.descripcion, fi.descripcion)
+            ORDER BY "Unidades Vendidas" DESC
+            LIMIT %s
+        """, engine, params=(emp_str, g_ini, g_fin, int(top_n)))
+
+    # KPIs generales
+    total_ventas_ger = float(df_cli["Total Facturado (Q)"].sum()) if not df_cli.empty else 0.0
+    total_fact_ger = int(df_cli["Facturas"].sum()) if not df_cli.empty else 0
+    total_unid_ger = float(df_prod_top["Unidades Vendidas"].sum()) if not df_prod_top.empty else 0.0
+
+    k1, k2, k3 = st.columns(3)
+    k1.metric("💰 Ventas en el Top", f"Q {total_ventas_ger:,.2f}")
+    k2.metric("🧾 Facturas del Top", f"{total_fact_ger}")
+    k3.metric("📦 Unidades Vendidas (Top)", f"{total_unid_ger:,.2f}")
+
+    st.markdown("---")
+    tab_cli, tab_prd = st.tabs([f"🏆 Top {top_n} Clientes", f"📦 Top {top_n} Productos"])
+
+    with tab_cli:
+        if df_cli.empty:
+            st.info("No hay ventas registradas para esta empresa en el rango seleccionado.")
+        else:
+            st.bar_chart(df_cli.set_index("Cliente")["Total Facturado (Q)"])
+            st.dataframe(df_cli, use_container_width=True)
+            d1, d2 = st.columns(2)
+            buf_c_x = io.BytesIO()
+            df_cli.to_excel(buf_c_x, index=False, engine="openpyxl")
+            d1.download_button("📥 Descargar Top Clientes (.xlsx)", buf_c_x.getvalue(), f"Top_Clientes_{selected_empresa_info[2]}_{g_ini}_{g_fin}.xlsx", key="dl_top_cli_x")
+            pdf_c = exportar_reporte_pdf(df_cli, f"Top {top_n} Clientes", selected_empresa_info[1], selected_empresa_info[2], f"Del {g_ini:%d/%m/%Y} al {g_fin:%d/%m/%Y}")
+            d2.download_button("📄 Descargar Top Clientes (PDF)", pdf_c, f"Top_Clientes_{selected_empresa_info[2]}_{g_ini}_{g_fin}.pdf", "application/pdf", key="dl_top_cli_p")
+
+    with tab_prd:
+        if df_prod_top.empty:
+            st.info("No hay productos vendidos vinculados al Kárdex en este rango de fechas.")
+        else:
+            st.bar_chart(df_prod_top.set_index("Producto")["Unidades Vendidas"])
+            st.dataframe(df_prod_top, use_container_width=True)
+            p1, p2 = st.columns(2)
+            buf_p_x = io.BytesIO()
+            df_prod_top.to_excel(buf_p_x, index=False, engine="openpyxl")
+            p1.download_button("📥 Descargar Top Productos (.xlsx)", buf_p_x.getvalue(), f"Top_Productos_{selected_empresa_info[2]}_{g_ini}_{g_fin}.xlsx", key="dl_top_prd_x")
+            pdf_p = exportar_reporte_pdf(df_prod_top, f"Top {top_n} Productos", selected_empresa_info[1], selected_empresa_info[2], f"Del {g_ini:%d/%m/%Y} al {g_fin:%d/%m/%Y}")
+            p2.download_button("📄 Descargar Top Productos (PDF)", pdf_p, f"Top_Productos_{selected_empresa_info[2]}_{g_ini}_{g_fin}.pdf", "application/pdf", key="dl_top_prd_p")
 # ==========================================
 # 2. FACTURA DE COMPRAS
 # ==========================================
