@@ -4822,7 +4822,7 @@ elif selected_menu == "⚖️ Balance General (Saldos)":
             st.download_button("📥 Descargar Balance en Excel (.xlsx)", b_xls2.getvalue(), f"Balance_{anio_b}.xlsx")
         else:
             st.info("Sin registros en el período seleccionado.")
-ui_pdf_rango_fechas(
+    ui_pdf_rango_fechas(
         empresa_id=selected_emp_id,
         empresa_nom=selected_empresa_info[1],
         empresa_nit=selected_empresa_info[2],
@@ -4961,7 +4961,7 @@ elif selected_menu == "🏛️ Balance Situación Financiera":
             col_ds2.download_button("📄 Descargar Balance Situación en PDF", pdf_s, f"Situacion_Financiera_{periodo_label}.pdf", "application/pdf")
         else:
             st.info("Sin registros en este período.")
-ui_pdf_rango_fechas(
+    ui_pdf_rango_fechas(
         empresa_id=selected_emp_id,
         empresa_nom=selected_empresa_info[1],
         empresa_nit=selected_empresa_info[2],
@@ -5100,7 +5100,7 @@ elif selected_menu == "📉 Estado de Resultados":
                 pdf_er = exportar_estado_financiero_pdf(res_er["lineas"], "ESTADO DE RESULTADOS", selected_empresa_info[1], selected_empresa_info[2],
                                                         periodo_txt, opts_er["folio"], cert_er, nivel=4, fecha_cierre=f_fin, tipo_cert="resultados")
                 col_de2.download_button("📄 Descargar Estado de Resultados en PDF", pdf_er, f"Estado_Resultados_{lbl_periodo}.pdf", "application/pdf")
-ui_pdf_rango_fechas(
+    ui_pdf_rango_fechas(
         empresa_id=selected_emp_id,
         empresa_nom=selected_empresa_info[1],
         empresa_nit=selected_empresa_info[2],
