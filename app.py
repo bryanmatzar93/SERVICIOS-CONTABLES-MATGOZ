@@ -314,10 +314,11 @@ def calcular_impuesto_renta(regimen_empresa, total_ingresos, utilidad_antes_impu
     tasa_desc = "0%"
     regimen_str = str(regimen_empresa)
 
-    if "Pequeño Contribuyente" in regimen_str:
+reg_low = regimen_str.lower()
+    if "pequeño contribuyente" in reg_low or "pequeno contribuyente" in reg_low:
         impuesto = (ing * Decimal("0.05")).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
         tasa_desc = "5% Pequeño Contribuyente"
-    elif "Opcional Simplificado" in regimen_str:
+    elif "opcional simplificado" in reg_low:
         if ing <= Decimal("30000.00"):
             impuesto = (ing * Decimal("0.05")).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
             tasa_desc = "5% Régimen Opcional"
@@ -325,13 +326,12 @@ def calcular_impuesto_renta(regimen_empresa, total_ingresos, utilidad_antes_impu
             excedente = ing - Decimal("30000.00")
             impuesto = (Decimal("1500.00") + excedente * Decimal("0.07")).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
             tasa_desc = "5% y 7% s/ Excedente"
-    elif "Sobre las Utilidades" in regimen_str:
+    elif "utilidades" in reg_low or "25%" in reg_low:
         if uai > Decimal("0.00"):
             impuesto = (uai * Decimal("0.25")).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
             tasa_desc = "25% s/ Utilidad Neta"
         else:
             tasa_desc = "25% (Pérdida Fiscal)"
-
     utilidad_despues_isr = (uai - impuesto).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
 
     es_sa = "S. A." in str(tipo_contribuyente).upper() or "SOCIEDAD ANÓNIMA" in str(tipo_contribuyente).upper()
