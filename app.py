@@ -314,7 +314,7 @@ def calcular_impuesto_renta(regimen_empresa, total_ingresos, utilidad_antes_impu
     tasa_desc = "0%"
     regimen_str = str(regimen_empresa)
 
-reg_low = regimen_str.lower()
+    reg_low = regimen_str.lower()
     if "pequeño contribuyente" in reg_low or "pequeno contribuyente" in reg_low:
         impuesto = (ing * Decimal("0.05")).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
         tasa_desc = "5% Pequeño Contribuyente"
