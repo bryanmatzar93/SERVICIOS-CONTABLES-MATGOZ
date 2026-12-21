@@ -11,6 +11,13 @@ import uuid
 import xml.etree.ElementTree as ET
 from xml.sax.saxutils import escape as _xml_escape
 from datetime import datetime, date, timedelta, timezone
+from decimal import Decimal, ROUND_HALF_UP
+
+def D(valor) -> Decimal:
+    """Convierte cualquier valor a Decimal exacto a 2 centavos (ROUND_HALF_UP)."""
+    if valor is None or valor == "":
+        return Decimal("0.00")
+    return Decimal(str(valor)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
 import html as _html
 import calendar as _calendar
 
@@ -127,7 +134,14 @@ NOMENCLATURA_BASE = [
     ("2.1.03.02", "Retenciones IVA por Pagar", "Pasivo"),
     ("2.1.03.99", "Provisión ISR por Pagar", "Pasivo"),
     ("2.2.01.01", "Préstamos Bancarios a Largo Plazo", "Pasivo"),
-    ("3.1.01.01", "Capital Social / Individual", "Capital"),
+    ("3.1.01.01", "Capital Autorizado", "Capital"),
+    ("3.1.01.02", "(-) Capital por Suscribir", "Capital"),
+    ("3.1.01.03", "Capital Suscrito", "Capital"),
+    ("3.1.01.04", "(-) Capital por Pagar (Accionistas)", "Capital"),
+    ("3.1.01.05", "Capital Pagado", "Capital"),
+    ("3.1.02.01", "Reserva Legal (5%)", "Capital"),
+    ("3.1.02.02", "Resultados Acumulados", "Capital"),
+    ("3.2.01.01", "Utilidad Líquida / Distribuible del Ejercicio", "Capital"),
     ("4.1.01.01", "Ventas de Mercaderías", "Ingreso"),
     ("4.1.01.02", "Servicios Contables y Profesionales", "Ingreso"),
     ("4.1.01.03", "Servicios de Transporte y Fletes", "Ingreso"),
@@ -278,29 +292,56 @@ def migrar_nomenclatura(empresa_id, reclasificar_compras=True):
         except Exception:
             pass
         raise
-
-def calcular_impuesto_renta(regimen_empresa, total_ingresos, utilidad_antes_impuestos):
-    impuesto = 0.0
+def aplicar_compensacion_iva_balance(df_activos, df_pasivos):
+    iva_cob = D(df_activos.loc[df_activos["codigo"].astype(str) == "1.1.03.01", "Saldo"].sum())
+    iva_pag = D(df_pasivos.loc[df_pasivos["codigo"].astype(str) == "2.1.02.01", "Saldo"].sum())
+    comp = min(max(iva_cob, Decimal("0.00")), max(iva_pag, Decimal("0.00")))
+    if comp > Decimal("0.00"):
+        df_activos = df_activos.copy()
+        df_pasivos = df_pasivos.copy()
+        df_activos.loc[df_activos["codigo"].astype(str) == "1.1.03.01", "Saldo"] = float(iva_cob - comp)
+        df_pasivos.loc[df_pasivos["codigo"].astype(str) == "2.1.02.01", "Saldo"] = float(iva_pag - comp)
+        df_activos = df_activos[df_activos["Saldo"].abs() >= 0.01]
+        df_pasivos = df_pasivos[df_pasivos["Saldo"].abs() >= 0.01]
+    return df_activos, df_pasivos
+def calcular_impuesto_renta(regimen_empresa, total_ingresos, utilidad_antes_impuestos, tipo_contribuyente="S. A."):
+    """
+    Fuente única de verdad con Decimal para ISR, Reserva Legal (5%) y Utilidad Líquida.
+    """
+    ing = D(total_ingresos)
+    uai = D(utilidad_antes_impuestos)
+    impuesto = Decimal("0.00")
     tasa_desc = "0%"
-    if "Pequeño" in str(regimen_empresa):
-        impuesto = round(total_ingresos * 0.05, 2)
-        tasa_desc = "5% s/ Ingresos Brutos (Pequeño Contribuyente)"
-    elif "Opcional" in str(regimen_empresa) or "Simplificado" in str(regimen_empresa):
-        if total_ingresos <= 30000.0:
-            impuesto = round(total_ingresos * 0.05, 2)
-            tasa_desc = "5% Régimen Opcional Simplificado"
+    regimen_str = str(regimen_empresa)
+
+    if "Pequeño Contribuyente" in regimen_str:
+        impuesto = (ing * Decimal("0.05")).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        tasa_desc = "5% Pequeño Contribuyente"
+    elif "Opcional Simplificado" in regimen_str:
+        if ing <= Decimal("30000.00"):
+            impuesto = (ing * Decimal("0.05")).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+            tasa_desc = "5% Régimen Opcional"
         else:
-            impuesto = round(1500.0 + (total_ingresos - 30000.0) * 0.07, 2)
-            tasa_desc = "5% hasta Q30k y 7% s/ Excedente"
-    elif "Utilidades" in str(regimen_empresa) or "General" in str(regimen_empresa):
-        if utilidad_antes_impuestos > 0:
-            impuesto = round(utilidad_antes_impuestos * 0.25, 2)
-            tasa_desc = "25% s/ Utilidad Neta (Actividades Lucrativas)"
+            excedente = ing - Decimal("30000.00")
+            impuesto = (Decimal("1500.00") + excedente * Decimal("0.07")).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+            tasa_desc = "5% y 7% s/ Excedente"
+    elif "Sobre las Utilidades" in regimen_str:
+        if uai > Decimal("0.00"):
+            impuesto = (uai * Decimal("0.25")).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+            tasa_desc = "25% s/ Utilidad Neta"
         else:
-            impuesto = 0.0
-            tasa_desc = "25% (Pérdida - Q0.00)"
-    ganancia_neta = round(utilidad_antes_impuestos - impuesto, 2)
-    return impuesto, ganancia_neta, tasa_desc
+            tasa_desc = "25% (Pérdida Fiscal)"
+
+    utilidad_despues_isr = (uai - impuesto).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+
+    es_sa = "S. A." in str(tipo_contribuyente).upper() or "SOCIEDAD ANÓNIMA" in str(tipo_contribuyente).upper()
+    if es_sa and utilidad_despues_isr > Decimal("0.00"):
+        reserva_legal = (utilidad_despues_isr * Decimal("0.05")).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    else:
+        reserva_legal = Decimal("0.00")
+
+    ganancia_neta = (utilidad_despues_isr - reserva_legal).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    return float(impuesto), float(ganancia_neta), tasa_desc, float(reserva_legal), float(utilidad_despues_isr)
 
 # ==========================================
 # CÁLCULO DE RETENCIONES (COMPRAS Y VENTAS)
@@ -1968,7 +2009,7 @@ def armar_estado_resultados(df_p, regimen):
     operacion = round(margen - gas, 2)
     otros_neto = round(oin - oga, 2)
     antes_isr = round(operacion + otros_neto, 2)
-    impuesto, neta, tasa_desc = calcular_impuesto_renta(regimen, ing + oin, antes_isr)
+    impuesto, neta, tasa_desc, reserva_legal, util_desp_isr = calcular_impuesto_renta(regimen, ing + oin, antes_isr)
     L = []
     L.append({"tipo": "titulo", "texto": "INGRESOS OPERACIONALES"}); L += ls_ing
     L.append({"tipo": "total", "texto": "TOTAL INGRESOS OPERACIONALES (VENTAS Y SERVICIOS)", "c3": ing})
@@ -1990,8 +2031,10 @@ def armar_estado_resultados(df_p, regimen):
     L.append({"tipo": "resultado", "texto": "UTILIDAD / PÉRDIDA ANTES DE ISR", "c3": antes_isr})
     L.append({"tipo": "linea3", "texto": f"(-) Impuesto Sobre la Renta (ISR) — {tasa_desc}", "c3": impuesto})
     L.append({"tipo": "espacio"})
-    L.append({"tipo": "resultado", "texto": "UTILIDAD / PÉRDIDA DESPUÉS DE ISR", "c3": neta})
-    L.append({"tipo": "final", "texto": "UTILIDAD / PÉRDIDA NETA DEL EJERCICIO", "c3": neta})
+    L.append({"tipo": "resultado", "texto": "UTILIDAD / PÉRDIDA DESPUÉS DE ISR", "c3": util_desp_isr})
+    if reserva_legal > 0:
+        L.append({"tipo": "linea3", "texto": "(-) Reserva Legal (5% s/ Utilidad Neta)", "c3": reserva_legal})
+    L.append({"tipo": "final", "texto": "UTILIDAD LÍQUIDA / DISTRIBUIBLE DEL EJERCICIO", "c3": neta})
     return {"ing": ing, "oin": oin, "cos": cos, "gas": gas, "oga": oga, "margen": margen, "operacion": operacion,
             "otros_neto": otros_neto, "antes_isr": antes_isr, "isr": impuesto, "neta": neta, "tasa_desc": tasa_desc, "lineas": L}
 
@@ -2176,9 +2219,10 @@ def ui_opciones_impresion(pfx):
         folio = a1.number_input("Folio inicial", min_value=1, value=1, key=f"{pfx}_folio")
         incluir = a2.checkbox("Incluir certificación del Perito Contador y firmas", value=True, key=f"{pfx}_cert")
         n1, n2 = st.columns(2)
-        nombre = n1.text_input("Nombre del Perito Contador", key=f"{pfx}_cont_nom")
-        sat = n2.text_input("Número de registro SAT del Contador", key=f"{pfx}_cont_sat")
+        nombre = n1.text_input("Nombre del Perito Contador", value="Bryan Steven Matzar Gómez", key=f"{pfx}_cont_nom")
+        sat = n2.text_input("Número de registro SAT del Contador", value="82068526", key=f"{pfx}_cont_sat")
     return {"folio": int(folio), "incluir": incluir, "nombre": nombre.strip(), "sat": sat.strip()}
+
 # ==========================================
 # PARCHE: EXPORTACIÓN PDF POR RANGO DE FECHAS (CON FORMATO FORMAL)
 # ==========================================
@@ -2258,7 +2302,7 @@ def ui_pdf_rango_fechas(empresa_id, empresa_nom, empresa_nit, tipo_reporte, key_
             )
             tot_ing = df_s[df_s['tipo'] == 'Ingreso']['Saldo'].sum()
             tot_gas = df_s[df_s['tipo'].isin(['Gasto', 'Costo'])]['Saldo'].sum()
-            m_imp, ganancia_neta, tasa_txt = calcular_impuesto_renta(regimen or "Opcional Simplificado", tot_ing, tot_ing - tot_gas)
+            m_imp, ganancia_neta, tasa_txt, _, _ = calcular_impuesto_renta(regimen or "Opcional Simplificado", tot_ing, tot_ing - tot_gas)
 
             bal = armar_balance_situacion(
                 df_s[df_s['tipo'] == 'Activo'],
@@ -5013,7 +5057,7 @@ elif selected_menu == "🏛️ Balance Situación Financiera":
                 ing_m = sub_m[sub_m['tipo'] == 'Ingreso']['saldo'].sum()
                 gas_m = sub_m[sub_m['tipo'].isin(['Gasto', 'Costo'])]['saldo'].sum()
                 ut_m = ing_m - gas_m
-                imp_m, gan_m, _ = calcular_impuesto_renta(selected_empresa_info[3], ing_m, ut_m)
+                imp_m, gan_m, _, _, _ = calcular_impuesto_renta(selected_empresa_info[3], ing_m, ut_m)
                 fila_ganancia[m_k] = gan_m
             fila_ganancia['TOTAL ANUAL ACUMULADO (Q)'] = sum([fila_ganancia[m] for m in cols_m])
 
@@ -5055,12 +5099,17 @@ elif selected_menu == "🏛️ Balance Situación Financiera":
             tot_ing = df_s_rep[df_s_rep['tipo'] == 'Ingreso']['Saldo'].sum()
             tot_gas = df_s_rep[df_s_rep['tipo'].isin(['Gasto', 'Costo'])]['Saldo'].sum()
             ut_ant = tot_ing - tot_gas
-            m_imp, ganancia_neta_sit, tasa_txt = calcular_impuesto_renta(selected_empresa_info[3], tot_ing, ut_ant)
+            m_imp, ganancia_neta_sit, tasa_txt, _, _ = calcular_impuesto_renta(selected_empresa_info[3], tot_ing, ut_ant)
 
-            activos = df_s_rep[df_s_rep['tipo'] == 'Activo']
-            pasivos = df_s_rep[df_s_rep['tipo'] == 'Pasivo']
-            capital = df_s_rep[df_s_rep['tipo'] == 'Capital']
+            activos = df_s_rep[df_s_rep['tipo'] == 'Activo'].copy()
+            pasivos = df_s_rep[df_s_rep['tipo'] == 'Pasivo'].copy()
+            capital = df_s_rep[df_s_rep['tipo'] == 'Capital'].copy()
 
+            # Compensación automática de IVA al cierre mensual
+            activos, pasivos = aplicar_compensacion_iva_balance(activos, pasivos)
+
+            # Fecha de emisión independiente
+            fecha_emision_bal = st.date_input("Fecha de emisión / firma del reporte:", value=date.today(), key="fec_emision_bal")
             tot_act = float(activos['Saldo'].sum())
             tot_pas = float(pasivos['Saldo'].sum()) + m_imp
             tot_pat = float(capital['Saldo'].sum()) + ganancia_neta_sit
@@ -5090,7 +5139,7 @@ elif selected_menu == "🏛️ Balance Situación Financiera":
             df_sit_final.to_excel(s_xls2, index=False, engine='openpyxl')
             col_ds1.download_button("📥 Descargar Balance Situación en Excel (.xlsx)", s_xls2.getvalue(), f"Situacion_Financiera_{periodo_label}.xlsx")
             pdf_s = exportar_estado_financiero_pdf(bal["lineas"], "BALANCE DE SITUACIÓN FINANCIERA", selected_empresa_info[1], selected_empresa_info[2],
-                                                   periodo_bal, opts_bal["folio"], cert_bal, nivel=4, fecha_cierre=f_fin_b, tipo_cert="situacion")
+                                                   periodo_bal, opts_bal["folio"], cert_bal, nivel=4, fecha_cierre=fecha_emision_bal, tipo_cert="situacion")
             col_ds2.download_button("📄 Descargar Balance Situación en PDF", pdf_s, f"Situacion_Financiera_{periodo_label}.pdf", "application/pdf")
         else:
             st.info("Sin registros en este período.")
@@ -5182,7 +5231,7 @@ elif selected_menu == "📉 Estado de Resultados":
             ant_m = {m: round(ope_m[m] + otr_m[m], 2) for m in cols_meses}
             isr_m, net_m = {}, {}
             for m in cols_meses:
-                isr_m[m], net_m[m], _ = calcular_impuesto_renta(regimen_er, ing_m[m] + oin_m[m], ant_m[m])
+                isr_m[m], net_m[m], _, _, _ = calcular_impuesto_renta(regimen_er, ing_m[m] + oin_m[m], ant_m[m])
 
             bloque_sec("INGRESOS OPERACIONALES", "ING", "TOTAL INGRESOS OPERACIONALES (VENTAS Y SERVICIOS)")
             bloque_sec("COSTO DE VENTAS", "COS", "TOTAL COSTO DE VENTAS")
