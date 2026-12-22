@@ -5112,15 +5112,11 @@ elif selected_menu == "🏛️ Balance Situación Financiera":
             fecha_emision_bal = st.date_input("Fecha de emisión / firma del reporte:", value=date.today(), key="fec_emision_bal")
             tot_act = float(activos['Saldo'].sum())
             tot_pas = float(pasivos['Saldo'].sum()) + m_imp
-if reserva_legal_sit > 0:
+            if reserva_legal_sit > 0:
                 capital = pd.concat([capital, pd.DataFrame([{
                     "codigo": "3.1.02.01", "nombre": "Reserva Legal (5%)", "tipo": "Capital", "Saldo": reserva_legal_sit
                 }])], ignore_index=True)
             tot_pat = float(capital['Saldo'].sum()) + ganancia_neta_sit
-    capital = pd.concat([capital, pd.DataFrame([{
-        "codigo": "3.1.02.01", "nombre": "Reserva Legal (5%)", "tipo": "Capital", "Saldo": reserva_legal_sit
-    }])], ignore_index=True)
-            tot_pat = float(capital['Saldo'].sum()) + ganancia_neta_sit + reserva_legal_sit
             tot_pas_pat = tot_pas + tot_pat
 
             c1, c2, c3, c4 = st.columns(4)
