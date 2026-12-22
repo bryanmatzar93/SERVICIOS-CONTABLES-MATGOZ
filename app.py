@@ -5096,9 +5096,10 @@ elif selected_menu == "🏛️ Balance Situación Financiera":
             df_s_rep['Saldo'] = df_s_rep.apply(
                 lambda r: (r['tot_debe'] - r['tot_haber']) if r['tipo'] in ('Activo', 'Gasto', 'Costo') else (r['tot_haber'] - r['tot_debe']), axis=1
             )
-            tot_ing = df_s_rep[df_s_rep['tipo'] == 'Ingreso']['Saldo'].sum()
-            tot_gas = df_s_rep[df_s_rep['tipo'].isin(['Gasto', 'Costo'])]['Saldo'].sum()
-            ut_ant = tot_ing - tot_gas
+            df_s_rep['Saldo'] = df_s_rep['Saldo'].apply(lambda x: float(D(x)))
+            tot_ing = float(sum(D(x) for x in df_s_rep[df_s_rep['tipo'] == 'Ingreso']['Saldo']))
+            tot_gas = float(sum(D(x) for x in df_s_rep[df_s_rep['tipo'].isin(['Gasto', 'Costo'])]['Saldo']))
+            ut_ant = float(D(tot_ing) - D(tot_gas))
             m_imp, ganancia_neta_sit, tasa_txt, reserva_legal_sit, _ = calcular_impuesto_renta(selected_empresa_info[3], tot_ing, ut_ant)
 
             activos = df_s_rep[df_s_rep['tipo'] == 'Activo'].copy()
