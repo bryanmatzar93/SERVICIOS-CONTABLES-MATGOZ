@@ -5099,7 +5099,7 @@ elif selected_menu == "🏛️ Balance Situación Financiera":
             tot_ing = df_s_rep[df_s_rep['tipo'] == 'Ingreso']['Saldo'].sum()
             tot_gas = df_s_rep[df_s_rep['tipo'].isin(['Gasto', 'Costo'])]['Saldo'].sum()
             ut_ant = tot_ing - tot_gas
-            m_imp, ganancia_neta_sit, tasa_txt, _, _ = calcular_impuesto_renta(selected_empresa_info[3], tot_ing, ut_ant)
+            m_imp, ganancia_neta_sit, tasa_txt, reserva_legal_sit, _ = calcular_impuesto_renta(selected_empresa_info[3], tot_ing, ut_ant)
 
             activos = df_s_rep[df_s_rep['tipo'] == 'Activo'].copy()
             pasivos = df_s_rep[df_s_rep['tipo'] == 'Pasivo'].copy()
@@ -5112,7 +5112,15 @@ elif selected_menu == "🏛️ Balance Situación Financiera":
             fecha_emision_bal = st.date_input("Fecha de emisión / firma del reporte:", value=date.today(), key="fec_emision_bal")
             tot_act = float(activos['Saldo'].sum())
             tot_pas = float(pasivos['Saldo'].sum()) + m_imp
+if reserva_legal_sit > 0:
+                capital = pd.concat([capital, pd.DataFrame([{
+                    "codigo": "3.1.02.01", "nombre": "Reserva Legal (5%)", "tipo": "Capital", "Saldo": reserva_legal_sit
+                }])], ignore_index=True)
             tot_pat = float(capital['Saldo'].sum()) + ganancia_neta_sit
+    capital = pd.concat([capital, pd.DataFrame([{
+        "codigo": "3.1.02.01", "nombre": "Reserva Legal (5%)", "tipo": "Capital", "Saldo": reserva_legal_sit
+    }])], ignore_index=True)
+            tot_pat = float(capital['Saldo'].sum()) + ganancia_neta_sit + reserva_legal_sit
             tot_pas_pat = tot_pas + tot_pat
 
             c1, c2, c3, c4 = st.columns(4)
